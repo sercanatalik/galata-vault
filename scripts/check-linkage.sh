@@ -17,6 +17,13 @@
 #      compiler will not say this for us, so a violation is a `#[cfg]` away
 #      and this is the guard that catches it.
 #
+# The hosted UI (`web`, which becomes gv-web) holds owner keys and decrypts.
+# It is the opposite of the server, so both halves say so: the server
+# feature set links none of the page-template crates, and the serving
+# modules may not name `crate::web` or the pages it shares with `gv ui`
+# (`crate::browser`). gv-web in turn is not a server: it links no database
+# and no axum.
+#
 # Usage: check-linkage.sh [check|plant|plants|targets|expect] [root]
 
 set -uo pipefail
@@ -37,6 +44,9 @@ fi
 VALUE_CRYPTO="chacha20poly1305 crypto_box age bech32 hkdf hmac"
 HOST="keyring rlimit rpassword clap pyo3"
 SERVING="rusqlite axum tokio tracing"
+# What only the two browser UIs link: a server that linked either would be
+# serving pages.
+PAGES="maud tiny_http"
 
 case "$VERB" in
     targets)
@@ -48,15 +58,22 @@ case "$VERB" in
     plants)
         echo "dependency"
         echo "module"
+        echo "web"
         exit 0
         ;;
     expect)
-        if [[ "${GV_GUARD_PLANT:-dependency}" == module ]]; then
-            echo "server_core"
-            echo "crate::seal"
-        else
-            echo "chacha20poly1305"
-        fi
+        case "${GV_GUARD_PLANT:-dependency}" in
+            module)
+                echo "server_core"
+                echo "crate::seal"
+                ;;
+            web)
+                echo "server names crate::web"
+                ;;
+            *)
+                echo "chacha20poly1305"
+                ;;
+        esac
         exit 0
         ;;
     plant)
@@ -65,6 +82,12 @@ case "$VERB" in
                 # The serving side reaching for value crypto.
                 printf '\n#[allow(unused_imports)]\nuse crate::seal::ConfigFormat;\n' \
                     >>"$ROOT/crates/galata-vault/src/server_core/auth.rs"
+                ;;
+            web)
+                # The server reaching for the hosted UI, and so for the
+                # sealed owner keys.
+                printf '\n#[allow(unused_imports)]\nuse crate::web::sealed::SealedStore;\n' \
+                    >>"$ROOT/crates/galata-vault/src/server/hygiene.rs"
                 ;;
             *)
                 # Value crypto pulled into the server feature set.
@@ -105,11 +128,14 @@ check_set() {
 
 check_set "sdk (default)"        "$SERVING $HOST aws-sdk-s3"                 
 check_set "sdk --features embedded" "axum tracing $HOST aws-sdk-s3"          --features embedded
-check_set "server only"          "$VALUE_CRYPTO $HOST ureq aws-sdk-s3"       --no-default-features --features server
+check_set "server only"          "$VALUE_CRYPTO $HOST $PAGES ureq aws-sdk-s3" --no-default-features --features server
 # gv-mcp is a host process: an async runtime and a process limit are its
 # own, and expected. A database, an HTTP server, a keychain or a prompt are
 # not.
 check_set "mcp only"             "rusqlite axum keyring rpassword clap pyo3 aws-sdk-s3" --no-default-features --features mcp
+# gv-web is a host process that holds keys: the SDK, a prompt and a process
+# limit are its own. It is not a vault server.
+check_set "web only"             "rusqlite axum pyo3 aws-sdk-s3"             --no-default-features --features web
 
 # 2. The module graph, by source.
 module_rule() {
@@ -125,12 +151,12 @@ module_rule() {
         fi
     done
 }
-module_rule server      keys seal client cli mcp
-module_rule server_core keys seal client cli mcp
-module_rule backend     keys seal client cli mcp
+module_rule server      keys seal client cli mcp web browser
+module_rule server_core keys seal client cli mcp web browser
+module_rule backend     keys seal client cli mcp web browser
 module_rule client      seal
 
 if (( failed )); then
     exit 1
 fi
-echo "linkage: ok. the server feature set links no value or name crypto, the SDK links no database, HTTP server or runtime, and the serving modules name no client-side crypto"
+echo "linkage: ok. the server feature set links no value or name crypto and no page templates, the SDK links no database, HTTP server or runtime, gv-web links no database or axum, and the serving modules name no client-side crypto and nothing of the hosted UI"

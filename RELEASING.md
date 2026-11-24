@@ -14,7 +14,7 @@ The tag is the decision. Nothing after it is approved or clicked.
 | What | Where | Built and published by |
 |---|---|---|
 | `galata-vault`, the one published crate | crates.io | `cargo publish --workspace` (`.github/workflows/crates.yml`) |
-| `gv`, `gv-server`, `gv-mcp` binaries and installers | the GitHub release | dist (`dist-workspace.toml`, `.github/workflows/release.yml`) |
+| `gv`, `gv-server`, `gv-mcp`, `gv-web` binaries and installers | the GitHub release | dist (`dist-workspace.toml`, `.github/workflows/release.yml`) |
 | The `galata-vault` Python package (wheels and sdist) | PyPI | maturin (`.github/workflows/wheels.yml`) |
 
 The three run in parallel off the same `v<version>` tag, and each one checks
@@ -22,8 +22,8 @@ that the tag and the tree name the same version before it uploads anything
 (`scripts/check-version.sh`, which CI runs on every push too).
 
 Everything else in the workspace is `publish = false` and never reaches
-crates.io: `gv`, `gv-server` and `gv-mcp` (thin wrappers that exist so dist
-can give each binary its own target list), `gv-py`, `gv-adversary` and
+crates.io: `gv`, `gv-server`, `gv-mcp` and `gv-web` (thin wrappers that exist
+so dist can give each binary its own target list), `gv-py`, `gv-adversary` and
 `gv-conformance`. `cargo publish --workspace` skips them without being told.
 
 ## Credentials

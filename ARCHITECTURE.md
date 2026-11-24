@@ -47,6 +47,15 @@ Client side, bottom to top:
 - **`cli`**: the `gv` command and the `gv ui` local UI, as a
   library another binary can brand. Built on the SDK. Start at `src/cli.rs`
   and `src/context.rs`.
+- **`browser`** (features `ui` or `web`): what the two browser UIs share:
+  the page templates, their assets, and the request and response types.
+  Start at `src/pages.rs`.
+- **`web`**: the hosted UI, which `crates/gv-web` turns into `gv-web`. The
+  same pages behind `tailscale serve`: an identity allow-list, owner keys in
+  a passphrase-sealed file, a passphrase step-up, an activity log. It is a
+  client that holds keys, so it sits at the top of the client column and is
+  never part of a server build. Start at `src/mod.rs`, then `src/app.rs`
+  and `src/sealed.rs`.
 - **`crates/gv-py`**: the Python package: a binding of the SDK, the bundled
   `gv`, and the private `_vectors` runner. Start at `src/lib.rs` and
   `python/galata_vault/__init__.py`.
@@ -87,7 +96,7 @@ Modules depend only on what is below them in their column, and the features
 are what make that checkable:
 
 ```text
-client:  proto → keys → seal → client → the crate root → cli, gv-py
+client:  proto → keys → seal → client → the crate root → cli → web, gv-py
                         (mcp uses client, never seal)
 server:  proto → backend → server_core → server
 ```
@@ -97,6 +106,12 @@ server column and does **not** enable `sdk`. So a server build has no value
 or name crypto compiled into it at all, and cannot grow any by accident: the
 code is not there to call.
 
+`web` is on the client side for a reason worth stating: `gv-web` runs on a
+server, but it is not *the* server. It holds owner keys and decrypts while
+unsealed. "The server cannot decrypt" is a claim about `gv-server`, the
+`server` column, and it stays true only if nothing of `web` is ever linked
+there.
+
 `embedded` is the one place the columns meet: the SDK links `server_core` and
 `backend` to serve itself in-process, and still no HTTP server, runtime or
 S3 client.
@@ -104,5 +119,6 @@ S3 client.
 Inside one crate the compiler cannot enforce the columns the way ten crates
 did -- a `#[cfg]` could widen them. [`scripts/check-linkage.sh`](scripts/check-linkage.sh)
 is what replaces it: it reads the dependency graph per feature set, and it
-reads the source for a serving module that names `crate::keys`, `crate::seal`
-or `crate::client`. Both halves fail the build.
+reads the source for a serving module that names `crate::keys`, `crate::seal`,
+`crate::client`, `crate::web` or `crate::browser`. Both halves fail the
+build.

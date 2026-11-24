@@ -165,6 +165,111 @@ install -d -m 700 -o galata-vault -g galata-vault /var/lib/galata-vault
   check [docs/spec/stability.md](../docs/spec/stability.md) for what a
   format marker guarantees.
 
+## On a tailnet
+
+A tailnet gives `gv-server` what it asks of a deployment with no proxy to
+run: `tailscale serve` terminates TLS on the host's `ts.net` name and
+forwards to loopback, which is exactly the shape above. Clients already
+require `https://` for any server that is not on loopback, and that is what
+they get.
+
+**Step 0: the vault server alone.** This needs nothing new, and it is worth
+doing first even if you want the hosted UI: it proves certificates, ACLs
+and clocks before a key goes anywhere near the host.
+
+```sh
+# On the host. MagicDNS and HTTPS certificates must be enabled for the tailnet.
+gv-server local --data-dir /var/lib/gv-server          # listens on 127.0.0.1:8750
+tailscale serve --bg --https=443 http://127.0.0.1:8750
+tailscale serve status
+```
+
+```sh
+# On your own machine.
+gv init acme --server https://vault.example-tailnet.ts.net
+```
+
+Owner work then happens from your machine, with `gv` and `gv ui`. The host
+holds ciphertext and no key.
+
+**Step 1: the hosted UI, if you want one.** `gv-web` is a second process on
+the same host, on its own port. While someone has it unsealed it can
+decrypt: read [docs/hosted-ui.md](../docs/hosted-ui.md) first.
+
+```toml
+# /etc/galata-vault/web.toml
+origin   = "https://vault.example-tailnet.ts.net:8443"
+allow    = ["you@example.com"]
+data_dir = "/var/lib/gv-web"
+server   = "https://vault.example-tailnet.ts.net"
+```
+
+```sh
+gv-web check --config /etc/galata-vault/web.toml
+gv-web init  --config /etc/galata-vault/web.toml       # at a terminal on the host
+gv-web --print-service systemd --config /etc/galata-vault/web.toml \
+    | sudo tee /etc/systemd/system/gv-web.service
+sudo systemctl daemon-reload && sudo systemctl enable --now gv-web
+tailscale serve --bg --https=8443 http://127.0.0.1:8751
+```
+
+**Step 2.** Open `https://vault.example-tailnet.ts.net:8443`, unseal, and
+add a delegation kit (`gv key export <path>` on your machine) on the keys
+page.
+
+What to get right:
+
+- **ACLs, by port.** Application hosts need the vault server's port and
+  must not reach the UI's. Tag the hosts, and say so:
+
+  ```json
+  {
+    "tagOwners": { "tag:vault": ["autogroup:admin"], "tag:app": ["autogroup:admin"] },
+    "acls": [
+      { "action": "accept", "src": ["tag:app", "autogroup:member"], "dst": ["tag:vault:443"] },
+      { "action": "accept", "src": ["you@example.com"],             "dst": ["tag:vault:8443"] }
+    ]
+  }
+  ```
+
+  `gv-web` has its own allow-list as well, and refuses a tagged device in
+  any case, because a tagged device carries no user identity.
+- **Never Funnel.** Funnel publishes a port to the internet. Do not enable
+  it for this host, and do not grant the host the `funnel` node attribute.
+  Funnel traffic carries no identity, so `gv-web` would refuse it, and
+  `gv-server` would still be signed-requests-only, but neither was built to
+  face the internet from here.
+- **Loopback only.** Both processes listen on `127.0.0.1`. `gv-web` refuses
+  any other address; `tailscale serve` proxies only to `127.0.0.1`.
+- **The certificate is public.** HTTPS certificates for `ts.net` names are
+  logged in Certificate Transparency: the machine name and the tailnet name
+  become public. Name the host accordingly.
+- **Clocks.** Request signatures are accepted within five minutes of the
+  server's clock. Run NTP on the host and on every client.
+- **Run each as its own unprivileged user**, each owning only its own data
+  directory. `gv-web`'s is not `gv-server`'s.
+- **Back up `gv-server`'s data directory**, as above. `gv-web`'s holds only
+  sealed keys that came from kits you already keep; losing it loses nothing
+  but the activity log.
+
+**On a Mac**, both services can run in one Apple container with the Mac's
+Tailscale in front: [apple-container/README.md](apple-container/README.md)
+has the image, a wrapper that does the steps above, and what the container
+changes.
+
+Rollback is stopping `gv-web`, `tailscale serve --https=8443 off`, and
+deleting its data directory. No vault changes: `gv-server` was never
+modified, and the kits still work.
+
+The `gv-server`, `gv-web` and `tailscale serve` commands above have been run
+on a tailnet (a macOS host, Tailscale 1.104): both ports came up on the
+host's `ts.net` certificate, `gv init` worked against the `https://` address,
+and `gv-web` saw the proxy's identity header, the original `Host`, and the
+caller's tailnet address. The systemd unit and the ACL policy have not been
+exercised; the checklist in
+[docs/hosted-ui.md](../docs/hosted-ui.md#manual-checklist) lists what is
+still to walk.
+
 ## Checking a server is honest
 
 A server is not trusted by clients, and you can hold your own to the same

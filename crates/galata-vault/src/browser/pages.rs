@@ -9,7 +9,7 @@ use crate::proto::tolerant::Tolerant;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
 use serde_json::json;
 
-use super::web::encode;
+use super::http::encode;
 use crate::AuditReport;
 use crate::Entry as Item;
 use crate::cli::secrets::{actor_text, writer_text};
@@ -33,13 +33,94 @@ pub struct RailProject {
     pub envs: Vec<RailEnv>,
 }
 
+/// Which shell serves the page, and what its top bar shows.
+pub enum Shell {
+    /// `gv ui`: this machine, the keychain, a terminal that confirms.
+    Local {
+        /// The active environment's server.
+        server: Option<String>,
+        /// "15 min".
+        idle: String,
+    },
+    /// `gv-web`: a host on a tailnet, a sealed store, a passphrase that
+    /// confirms.
+    Hosted {
+        /// The Tailscale login the session belongs to.
+        login: String,
+        /// The device, as the proxy names it: its tailnet address.
+        device: String,
+        /// Seconds until the store seals if the session stays idle.
+        seals_in: u64,
+    },
+}
+
 pub struct Frame {
     /// The binary's name, in the page's hints.
     pub bin: &'static str,
     pub rail: Vec<RailProject>,
     pub active: Option<String>,
-    pub server: Option<String>,
-    pub idle: String,
+    pub shell: Shell,
+}
+
+impl Frame {
+    pub fn hosted(&self) -> bool {
+        matches!(self.shell, Shell::Hosted { .. })
+    }
+
+    /// What the page calls the process serving it: `gv ui`, or `gv-web`.
+    pub fn product(&self) -> String {
+        product(self.bin, self.hosted())
+    }
+}
+
+fn product(bin: &str, hosted: bool) -> String {
+    if hosted {
+        bin.to_owned()
+    } else {
+        format!("{bin} ui")
+    }
+}
+
+/// The rail: every project the owner holds a key for, with its environments.
+pub fn rail_from(state: &crate::LocalState) -> Vec<RailProject> {
+    let mut rail = Vec::new();
+    for (name, p) in &state.projects {
+        let key = if p.held.iter().any(|h| h == name) {
+            "project key"
+        } else if p.held.is_empty() {
+            "no key"
+        } else {
+            "environment kit"
+        };
+        let mut root = None;
+        let mut envs = Vec::new();
+        for (path, node) in &p.tree {
+            let Ok(parsed) = path.parse::<crate::EnvPath>() else {
+                continue;
+            };
+            let id = node.vault_id.to_hex();
+            let env = RailEnv {
+                path: path.clone(),
+                label: parsed.last().as_str().to_owned(),
+                depth: parsed.depth(),
+                kit: p.held.contains(path) && !parsed.is_project(),
+                rekeyed: node.sealed,
+                vault: id[..id.len().min(8)].to_owned(),
+            };
+            if parsed.is_project() {
+                root = Some(env);
+            } else {
+                envs.push(env);
+            }
+        }
+        rail.push(RailProject {
+            name: name.clone(),
+            key,
+            root,
+            envs,
+        });
+    }
+    rail
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,35 +140,35 @@ pub struct CmpRow {
 
 // The tower mark, the same path as site/assets/logo.svg: filled, not stroked
 // (`.mark` in the stylesheet).
-const MARK: &str = r#"<svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="4.2" r="1.6"/><path fill-rule="evenodd" d="M32 6.5L46.5 25.5H44.5V34H42V56H46V60H18V56H22V34H19.5V25.5H17.5ZM24.2 32V29.4A1.8 1.8 0 0 1 27.8 29.4V32ZM30.2 32V29.4A1.8 1.8 0 0 1 33.8 29.4V32ZM36.2 32V29.4A1.8 1.8 0 0 1 39.8 29.4V32ZM30.8 42V38.6A1.2 1.2 0 0 1 33.2 38.6V42ZM29.6 47.5A2.4 2.4 0 0 1 34.4 47.5A2.4 2.4 0 0 1 33.38 49.47L34.3 55H29.7L30.62 49.47A2.4 2.4 0 0 1 29.6 47.5Z"/></svg>"#;
+pub const MARK: &str = r#"<svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="4.2" r="1.6"/><path fill-rule="evenodd" d="M32 6.5L46.5 25.5H44.5V34H42V56H46V60H18V56H22V34H19.5V25.5H17.5ZM24.2 32V29.4A1.8 1.8 0 0 1 27.8 29.4V32ZM30.2 32V29.4A1.8 1.8 0 0 1 33.8 29.4V32ZM36.2 32V29.4A1.8 1.8 0 0 1 39.8 29.4V32ZM30.8 42V38.6A1.2 1.2 0 0 1 33.2 38.6V42ZM29.6 47.5A2.4 2.4 0 0 1 34.4 47.5A2.4 2.4 0 0 1 33.38 49.47L34.3 55H29.7L30.62 49.47A2.4 2.4 0 0 1 29.6 47.5Z"/></svg>"#;
 // Lucide-style icons, drawn by the stylesheet's `svg` rule.
-const FOLDER: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
-const KEY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>"#;
-const LOCK: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
-const LOCK_OPEN: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>"#;
-const MOON: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>"#;
-const COPY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
-const EYE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
-const HISTORY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"#;
-const TRASH: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>"#;
-const PLUS: &str =
+pub const FOLDER: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
+pub const KEY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>"#;
+pub const LOCK: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
+pub const LOCK_OPEN: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>"#;
+pub const MOON: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>"#;
+pub const COPY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="14" height="14" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
+pub const EYE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+pub const HISTORY: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>"#;
+pub const TRASH: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>"#;
+pub const PLUS: &str =
     r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#;
-const COMPARE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/></svg>"#;
-const RESTORE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#;
-const CLOSE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
-const ALERT: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.7 18-8-14a2 2 0 0 0-3.5 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#;
-const SHIELD: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>"#;
-const UNLINK: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18.84 12.25 1.72-1.71h-.02a5 5 0 0 0-.12-7.07 5 5 0 0 0-6.95 0l-1.72 1.71"/><path d="m5.17 11.75-1.71 1.71a5 5 0 0 0 .12 7.07 5 5 0 0 0 6.95 0l1.71-1.71"/><path d="M8 2v3"/><path d="M2 8h3"/><path d="M16 19v3"/><path d="M19 16h3"/></svg>"#;
-const TERMINAL: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>"#;
+pub const COMPARE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/></svg>"#;
+pub const RESTORE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#;
+pub const CLOSE: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#;
+pub const ALERT: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21.7 18-8-14a2 2 0 0 0-3.5 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#;
+pub const SHIELD: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>"#;
+pub const UNLINK: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18.84 12.25 1.72-1.71h-.02a5 5 0 0 0-.12-7.07 5 5 0 0 0-6.95 0l-1.72 1.71"/><path d="m5.17 11.75-1.71 1.71a5 5 0 0 0 .12 7.07 5 5 0 0 0 6.95 0l1.71-1.71"/><path d="M8 2v3"/><path d="M2 8h3"/><path d="M16 19v3"/><path d="M19 16h3"/></svg>"#;
+pub const TERMINAL: &str = r#"<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>"#;
 
-const MASK: &str = "••••••••••••";
+pub const MASK: &str = "••••••••••••";
 
-fn icon(svg: &'static str) -> PreEscaped<&'static str> {
+pub fn icon(svg: &'static str) -> PreEscaped<&'static str> {
     PreEscaped(svg)
 }
 
 /// "3 min ago", "2 h ago", "4 d ago".
-fn ago(ts: i64) -> String {
+pub fn ago(ts: i64) -> String {
     let d = (now() - ts).max(0);
     match d {
         0..60 => "just now".to_owned(),
@@ -139,7 +220,7 @@ fn decrypts_any(scope: &Tolerant<Scope>) -> &'static str {
     scope.get().map_or("unknown to this gv", decrypts)
 }
 
-fn env_url(env: &str, tab: &str) -> String {
+pub fn env_url(env: &str, tab: &str) -> String {
     format!("/e/{env}/{tab}")
 }
 
@@ -163,20 +244,20 @@ fn depth_class(depth: usize) -> &'static str {
     }
 }
 
-fn head(title: &str, bin: &str) -> Markup {
+fn head(title: &str, product: &str) -> Markup {
     html! {
         head {
             meta charset="utf-8";
             meta name="viewport" content="width=device-width, initial-scale=1";
             meta name="referrer" content="no-referrer";
-            title { (title) " · " (bin) " ui" }
+            title { (title) " · " (product) }
             link rel="stylesheet" href="/assets/app.css";
             script src="/assets/app.js" {}
         }
     }
 }
 
-fn crumb(env: &str) -> Markup {
+pub fn crumb(env: &str) -> Markup {
     let (project, rest) = env.split_once('/').unwrap_or((env, ""));
     html! {
         span.muted { (project) }
@@ -187,7 +268,7 @@ fn crumb(env: &str) -> Markup {
     }
 }
 
-fn state_card(icon_svg: &'static str, title: &str, body: &str, how: Markup) -> Markup {
+pub fn state_card(icon_svg: &'static str, title: &str, body: &str, how: Markup) -> Markup {
     html! {
         div.card.state {
             div.state-icon { (icon(icon_svg)) }
@@ -206,12 +287,38 @@ fn standalone(bin: &str, crumb_text: &str, cards: Markup, boot: bool) -> Markup 
     html! {
         (DOCTYPE)
         html lang="en" {
-            (head(&format!("{bin} ui"), bin))
+            (head(&format!("{bin} ui"), &product(bin, false)))
             body.gv.state-page data-boot[boot] {
                 header.top {
                     div.brand { (icon(MARK)) span { "galata vault" } span.ui { "ui" } }
                     div.vsep {}
                     div.crumb { span.muted { (crumb_text) } }
+                }
+                main.states { (cards) }
+            }
+        }
+    }
+}
+
+/// A page with no session behind it, for the hosted shell: the sealed and
+/// uninitialised states. `data` marks the body for the page script.
+pub fn hosted_standalone(
+    bin: &str,
+    crumb_text: &str,
+    data: &str,
+    right: Markup,
+    cards: Markup,
+) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (head(crumb_text, bin))
+            body.gv.state-page data-page=(data) {
+                header.top {
+                    div.brand { (icon(MARK)) span { "galata vault" } span.ui { (bin) } }
+                    div.vsep {}
+                    div.crumb { span.muted { (crumb_text) } }
+                    div.top-right { (right) }
                 }
                 main.states { (cards) }
             }
@@ -310,7 +417,7 @@ fn rail(f: &Frame) -> Markup {
     let on = |path: &str| f.active.as_deref() == Some(path);
     html! {
         nav.card.rail {
-            div.ch { div.ct { "projects" } div.cd { "keys held on this machine" } }
+            div.ch { div.ct { "projects" } div.cd { @if f.hosted() { "keys held on this host" } @else { "keys held on this machine" } } }
             div.tree {
                 @for p in &f.rail {
                     @match &p.root {
@@ -333,29 +440,52 @@ fn rail(f: &Frame) -> Markup {
                     }
                 }
                 @if f.rail.is_empty() {
-                    div.muted.small.pad { "no projects here yet: create one with " (f.bin) " init" }
+                    @if f.hosted() {
+                        div.muted.small.pad { "no keys here yet: add a kit on the keys page" }
+                    } @else {
+                        div.muted.small.pad { "no projects here yet: create one with " (f.bin) " init" }
+                    }
                 }
             }
-            div.cf { a.btn.xs.outline href="/projects" { "all environments" } }
+            div.cf {
+                a.btn.xs.outline href="/projects" { "all environments" }
+                @if f.hosted() {
+                    a.btn.xs.outline href="/keys" { (icon(KEY)) "keys" }
+                    a.btn.xs.outline href="/activity" { (icon(HISTORY)) "activity" }
+                }
+            }
         }
     }
 }
 
-fn layout(f: &Frame, title: &str, crumb: Markup, main: Markup) -> Markup {
+pub fn layout(f: &Frame, title: &str, crumb: Markup, main: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
-            (head(title, f.bin))
+            (head(title, &f.product()))
             body.gv data-app {
                 header.top {
-                    div.brand { (icon(MARK)) span { "galata vault" } span.ui { (f.bin) " ui" } }
+                    div.brand { (icon(MARK)) span { "galata vault" } span.ui { (f.product()) } }
                     div.vsep {}
                     div.crumb { (crumb) }
                     div.top-right {
-                        @if let Some(s) = &f.server {
-                            div.chip { span.dot.ok {} span.b { "server" } span.muted.mono.small { (s) } }
+                        @match &f.shell {
+                            Shell::Local { server, idle } => {
+                                @if let Some(s) = server {
+                                    div.chip { span.dot.ok {} span.b { "server" } span.muted.mono.small { (s) } }
+                                }
+                                div.chip { (icon(LOCK_OPEN)) span.b { "unlocked" } span.muted { "locks after " (idle) " idle" } }
+                            }
+                            Shell::Hosted { login, device, seals_in } => {
+                                div.chip title="the Tailscale identity this session belongs to" {
+                                    span.dot.ok {} span.b { (login) } span.muted.mono.small { (device) }
+                                }
+                                div.chip {
+                                    (icon(LOCK_OPEN)) span.b { "unsealed" }
+                                    span.muted { "seals in " span data-seal-countdown=(seals_in) { (clock(*seals_in)) } " if idle" }
+                                }
+                            }
                         }
-                        div.chip { (icon(LOCK_OPEN)) span.b { "unlocked" } span.muted { "locks after " (f.idle) " idle" } }
                         button.btn.ism.outline type="button" title="light or dark" data-theme-toggle { (icon(MOON)) }
                         button.btn.sm.outline type="button" data-lock { (icon(LOCK)) "lock" }
                     }
@@ -364,13 +494,86 @@ fn layout(f: &Frame, title: &str, crumb: Markup, main: Markup) -> Markup {
                     (rail(f))
                     main.main { (main) }
                 }
-                (overlays(f.bin))
+                @if f.hosted() { (hosted_overlays(f.bin)) } @else { (overlays(f.bin)) }
             }
         }
     }
 }
 
-fn env_head(env: &str, status: Option<&VaultStatus>, actions: Markup) -> Markup {
+/// `14:59`.
+pub fn clock(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// The hosted shell's dialogs. A critical operation is restated as the
+/// service holds it and waits for the passphrase; a minted token is shown
+/// once, here, because there is no other way to reach the viewer.
+fn hosted_overlays(bin: &str) -> Markup {
+    html! {
+        div.overlay data-overlay="locked" hidden {
+            (state_card(LOCK, "sealed", &format!("this page dropped everything it was showing, and {bin} sealed the key store: the keys are gone from its memory. applications are unaffected, because they read with tokens from the vault server."), html! { a.btn.sm href="/" { "unlock" } }))
+        }
+        div.overlay data-overlay="stopped" hidden {
+            (state_card(TERMINAL, &format!("{bin} is not answering"), "the service that holds the sealed keys cannot be reached from this browser. the vault server may still be running, but it never decrypts.", html! { a.btn.sm.outline href="/" { "try again" } }))
+        }
+        div.scrim.modal data-modal="stepup" hidden {
+            form.dialog data-stepup-form {
+                div {
+                    div.dt data-stepup-title {}
+                    div.dd { "this is what " (bin) " holds and will do if the passphrase is right, whatever this page sends with it." }
+                }
+                div.box.stepup-lines data-stepup-lines {}
+                label.field {
+                    span { "passphrase" }
+                    input.input type="password" name="passphrase" required autocomplete="current-password" spellcheck="false";
+                }
+                div.status {
+                    span.dot.amber data-stepup-dot {}
+                    span.b data-stepup-state {}
+                    span.muted.small.push data-stepup-left {}
+                }
+                div.form-error data-form-error hidden {}
+                div.df {
+                    button.btn.sm.ghost type="button" data-close { "cancel" span.kbd { "esc" } }
+                    button.btn.sm.danger-solid type="submit" data-stepup-ok { "confirm" }
+                }
+            }
+        }
+        div.scrim.modal data-modal="token" hidden {
+            div.dialog {
+                div {
+                    div.dt { "token · shown once" }
+                    div.dd data-token-about {}
+                }
+                div.box.tokenbox {
+                    span.mono.mask data-token-value { (MASK) }
+                    div.row {
+                        button.btn.sm.outline type="button" data-token="show" { (icon(EYE)) "show" }
+                        button.btn.sm.outline type="button" data-token="copy" { (icon(COPY)) "copy" }
+                        button.btn.sm.outline type="button" data-token="download" { "download" }
+                        span.muted.small.push data-token-left {}
+                    }
+                }
+                div.muted.small { "copy and download happen in this browser: " (bin) " writes the token to no file and no clipboard on the host, and keeps no copy once you close this. it stays registered until it expires or is revoked." }
+                div.df {
+                    button.btn.sm type="button" data-close { "done" span.kbd { "esc" } }
+                }
+            }
+        }
+        div.scrim.modal data-modal="ask" hidden {
+            div.dialog {
+                div.dt data-ask-text {}
+                div.df {
+                    button.btn.sm.ghost type="button" data-close { "cancel" }
+                    button.btn.sm.danger-solid type="button" data-ask-ok { "ok" }
+                }
+            }
+        }
+        div.toast data-toast hidden {}
+    }
+}
+
+pub fn env_head(env: &str, status: Option<&VaultStatus>, actions: Markup) -> Markup {
     html! {
         div.ch {
             div.ct.mono { (env) }
@@ -387,11 +590,16 @@ fn env_head(env: &str, status: Option<&VaultStatus>, actions: Markup) -> Markup 
     }
 }
 
-fn tabs(env: &str, active: &str) -> Markup {
+pub fn tabs(f: &Frame, env: &str, active: &str) -> Markup {
+    let all: &[&str] = if f.hosted() {
+        &["secrets", "configs", "tokens", "audit", "compare"]
+    } else {
+        &["secrets", "tokens", "audit", "compare"]
+    };
     html! {
         nav.tabs {
-            @for t in ["secrets", "tokens", "audit", "compare"] {
-                a.tab.on[t == active] href=(env_url(env, t)) { (t) }
+            @for t in all {
+                a.tab.on[*t == active] href=(env_url(env, t)) { (t) }
             }
         }
     }
@@ -408,11 +616,13 @@ pub fn secrets(
     copy_clears_in: Option<u64>,
     reveal_secs: u64,
 ) -> Markup {
-    let copy_ok = copy_clears_in.is_some();
+    let copy_ok = copy_clears_in.is_some() || f.hosted();
     let live = items.iter().filter(|i| !i.deleted).count();
     let deleted = items.len() - live;
     let shown: Vec<&Item> = items.iter().filter(|i| all || !i.deleted).collect();
-    let copy_title = if copy_ok {
+    let copy_title = if f.hosted() {
+        "copy: the value comes to this page, then to this device's clipboard"
+    } else if copy_ok {
         "copy to the clipboard"
     } else {
         "copying needs pbcopy, wl-copy, xclip or xsel"
@@ -423,7 +633,7 @@ pub fn secrets(
                 a.btn.xs.outline href=(env_url(env, "compare")) { (icon(COMPARE)) "compare" }
                 button.btn.xs type="button" data-open="add-secret" { (icon(PLUS)) "add secret" }
             }))
-            (tabs(env, "secrets"))
+            (tabs(f, env, "secrets"))
             div.grid.t-secrets {
                 div.th { div { "name" } div { "value" } div { "ver" } div { "updated" } div.r { "size" } div {} }
                 @for i in &shown {
@@ -470,7 +680,9 @@ pub fn secrets(
                     }
                 }
                 span.push {
-                    @if let Some(secs) = copy_clears_in {
+                    @if f.hosted() {
+                        "reveal and copy both send the value to this page, and both are recorded in the activity log"
+                    } @else if let Some(secs) = copy_clears_in {
                         "copy goes to the clipboard, never through this page, and clears in " (secs) " s"
                     } @else {
                         "copying needs pbcopy, wl-copy, xclip or xsel; reveal instead"
@@ -483,7 +695,7 @@ pub fn secrets(
                 input type="hidden" name="env" value=(env);
                 div {
                     div.dt { "Add a secret to " (env) }
-                    div.dd { "the value travels in this request's body only, and " (f.bin) " ui encrypts it before it reaches the server." }
+                    div.dd { "the value travels in this request's body only, and " (f.product()) " encrypts it before it reaches the server." }
                 }
                 label.field { span { "name" } input.input name="name" required autocomplete="off" spellcheck="false"; }
                 label.field { span { "value" } textarea.input name="value" required rows="4" autocomplete="off" spellcheck="false" {} }
@@ -574,6 +786,13 @@ pub fn tokens(f: &Frame, env: &str, rows: &[TokenRow], status: Option<&VaultStat
                         option value="append" { "append" }
                         option value="meta" { "meta" }
                         option value="admin" { "admin" }
+                        @if f.hosted() {
+                            option value="config" { "config" }
+                            option value="config-write" { "config-write" }
+                        }
+                    }
+                    @if f.hosted() {
+                        input.input.sm name="only" placeholder="only these names (optional)" autocomplete="off" spellcheck="false";
                     }
                     select.input.sm name="ttl" {
                         option value="1d" { "1 day" }
@@ -584,7 +803,7 @@ pub fn tokens(f: &Frame, env: &str, rows: &[TokenRow], status: Option<&VaultStat
                     button.btn.xs type="submit" { (icon(PLUS)) "mint token" }
                 }
             }))
-            (tabs(env, "tokens"))
+            (tabs(f, env, "tokens"))
             div.grid.t-tokens {
                 div.th { div { "token" } div { "scope" } div { "decrypts" } div { "limited to" } div { "minted" } div { "expires" } div {} }
                 @for t in rows {
@@ -636,7 +855,7 @@ pub fn audit(
     let body = html! {
         section.card.panel {
             (env_head(env, status, html! {}))
-            (tabs(env, "audit"))
+            (tabs(f, env, "audit"))
             @match report {
                 Ok(r) => {
                     div.pad {
@@ -678,7 +897,7 @@ pub fn audit(
                     }
                     div.cf {
                         span { (r.entries.len().min(300)) " rows shown · " (r.new_rows) " new since the stored head" }
-                        span.push { "reads made through " (f.bin) " ui are recorded like any other read" }
+                        span.push { "reads made through " (f.product()) " are recorded like any other read" }
                     }
                 }
                 Err(e) => {
@@ -707,7 +926,7 @@ pub fn compare(
         section.card.panel {
             div.ch {
                 div.ct { "compare " span.mono { (env) } }
-                div.cd { "decrypted and compared in " (f.bin) " ui, from two independent reads: the server never learns the two are related, and this page gets only same or different." }
+                div.cd { "decrypted and compared in " (f.product()) ", from two independent reads: the server never learns the two are related, and this page gets only same or different." }
                 div.ca {
                     form.inline method="get" action=(env_url(env, "compare")) {
                         select.input.sm name="with" {
@@ -720,7 +939,7 @@ pub fn compare(
                     }
                 }
             }
-            (tabs(env, "compare"))
+            (tabs(f, env, "compare"))
             @if let Some((with, rows)) = result {
                 div.chips {
                     span.chip.on { "all " span.muted { (rows.len()) } }
@@ -764,11 +983,19 @@ pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
     let body = html! {
         section.card.panel {
             div.ch {
-                div.ct { "projects on this machine" }
-                div.cd { "a project key or an environment kit sits in the keychain; every environment below a held key is derived on use, never stored" }
-                div.ca {
-                    span.muted.small {
-                        "new projects: " span.mono { (f.bin) " init" } " · recovery: " span.mono { (f.bin) " recover" } " · kits and rekey stay in the CLI"
+                @if f.hosted() {
+                    div.ct { "projects on this host" }
+                    div.cd { "a project key or an environment kit sits in the sealed store; every environment below a held key is derived on use, never stored" }
+                    div.ca {
+                        span.muted.small { "creating a project, exporting a kit and rekey stay in the CLI · " a href="/keys" { "keys held here" } }
+                    }
+                } @else {
+                    div.ct { "projects on this machine" }
+                    div.cd { "a project key or an environment kit sits in the keychain; every environment below a held key is derived on use, never stored" }
+                    div.ca {
+                        span.muted.small {
+                            "new projects: " span.mono { (f.bin) " init" } " · recovery: " span.mono { (f.bin) " recover" } " · kits and rekey stay in the CLI"
+                        }
                     }
                 }
             }
@@ -788,7 +1015,7 @@ pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
                         div.trow {
                             div.path.(depth_class(e.depth)) { span.mono { (e.path) } }
                             div.muted {
-                                @if e.kit { "environment kit · keychain" } @else if e.rekeyed { "rekeyed · sealed in its parent" } @else { "derived" }
+                                @if e.kit && f.hosted() { "environment kit · sealed store" } @else if e.kit { "environment kit · keychain" } @else if e.rekeyed { "rekeyed · sealed in its parent" } @else { "derived" }
                             }
                             div.muted.mono { (e.vault) }
                             div.acts {
@@ -803,7 +1030,13 @@ pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
                         }
                     }
                 }
-                @if f.rail.is_empty() { div.empty { "no projects here yet: create one with " (f.bin) " init, or bring one with " (f.bin) " recover" } }
+                @if f.rail.is_empty() {
+                    @if f.hosted() {
+                        div.empty { "no keys here yet: add a recovery or delegation kit on the " a href="/keys" { "keys page" } }
+                    } @else {
+                        div.empty { "no projects here yet: create one with " (f.bin) " init, or bring one with " (f.bin) " recover" }
+                    }
+                }
             }
             div.cf {
                 form.inline data-form="/api/env/add" {
@@ -821,7 +1054,7 @@ pub fn problem(f: &Frame, message: &str) -> Markup {
     let body = html! {
         section.card.panel {
             div.pad.first {
-                div.alert.fail { (icon(ALERT)) div.at { (f.bin) " ui could not do that" } div.ad { (message) } }
+                div.alert.fail { (icon(ALERT)) div.at { (f.product()) " could not do that" } div.ad { (message) } }
             }
         }
     };
@@ -830,4 +1063,122 @@ pub fn problem(f: &Frame, message: &str) -> Markup {
 
 pub fn not_found(f: &Frame) -> Markup {
     problem(f, "there is no such page")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rail() -> Vec<RailProject> {
+        vec![RailProject {
+            name: "acme".into(),
+            key: "project key",
+            root: Some(RailEnv {
+                path: "acme".into(),
+                label: "acme".into(),
+                depth: 1,
+                kit: false,
+                rekeyed: false,
+                vault: "0a1b2c3d".into(),
+            }),
+            envs: vec![RailEnv {
+                path: "acme/<b>dev".into(),
+                label: "<b>dev".into(),
+                depth: 2,
+                kit: true,
+                rekeyed: false,
+                vault: "4e5f6a7b".into(),
+            }],
+        }]
+    }
+
+    fn local() -> Frame {
+        Frame {
+            bin: "gv",
+            rail: rail(),
+            active: Some("acme".into()),
+            shell: Shell::Local {
+                server: Some("http://127.0.0.1:8750".into()),
+                idle: "15 min".into(),
+            },
+        }
+    }
+
+    fn hosted() -> Frame {
+        Frame {
+            bin: "gv-web",
+            rail: rail(),
+            active: Some("acme".into()),
+            shell: Shell::Hosted {
+                login: "owner@example.com".into(),
+                device: "100.64.0.7".into(),
+                seals_in: 899,
+            },
+        }
+    }
+
+    /// The local shell's pages, byte for byte as they were before the pages
+    /// moved here and the frame learned about a second shell. The files were
+    /// rendered from the code as it stood in 0.5.1.
+    #[test]
+    fn the_local_shell_renders_as_it_did() {
+        let f = local();
+        let cases: [(&str, String); 6] = [
+            (
+                include_str!("testdata/local-projects.html"),
+                projects(&f, &["w".into()]).into_string(),
+            ),
+            (
+                include_str!("testdata/local-secrets.html"),
+                secrets(&f, "acme", &[], false, None, None, Some(30), 10).into_string(),
+            ),
+            (
+                include_str!("testdata/local-tokens.html"),
+                tokens(&f, "acme", &[], None).into_string(),
+            ),
+            (
+                include_str!("testdata/local-compare.html"),
+                compare(&f, "acme", &["acme/<b>dev".into()], None).into_string(),
+            ),
+            (
+                include_str!("testdata/local-boot.html"),
+                boot("gv").into_string(),
+            ),
+            (
+                include_str!("testdata/local-no-session.html"),
+                no_session("gv").into_string(),
+            ),
+        ];
+        for (i, (was, now)) in cases.iter().enumerate() {
+            assert_eq!(was, now, "page {i} changed");
+        }
+    }
+
+    #[test]
+    fn the_hosted_frame_shows_identity_and_the_seal_and_no_terminal() {
+        let page = secrets(&hosted(), "acme", &[], false, None, None, None, 10).into_string();
+        for must in [
+            "owner@example.com",
+            "100.64.0.7",
+            "unsealed",
+            "data-seal-countdown=\"899\"",
+            "14:59",
+            "data-lock",
+            "data-modal=\"stepup\"",
+            "data-modal=\"token\"",
+            "/e/acme/configs",
+            "reveal and copy both send the value to this page",
+            "href=\"/keys\"",
+            "href=\"/activity\"",
+        ] {
+            assert!(page.contains(must), "the hosted frame lacks {must}");
+        }
+        for never in ["terminal", "keychain", "gv ui", "pbcopy", "data-handover"] {
+            assert!(!page.contains(never), "the hosted frame says {never}");
+        }
+        // Markup in a name stays text in either shell.
+        assert!(page.contains("&lt;b&gt;dev") && !page.contains("<b>dev"));
+        let local = secrets(&local(), "acme", &[], false, None, None, Some(30), 10).into_string();
+        assert!(local.contains("locks after 15 min idle") && !local.contains("unsealed"));
+    }
 }

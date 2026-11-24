@@ -1,0 +1,26 @@
+[package]
+name = "gv-web"
+description = "The gv-web binary: the vault UI for one always-on host on a tailnet. Not published: it is a thin wrapper around the galata-vault crate, which is where the code and the version live."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# The one published crate is galata-vault. This crate exists so that dist can
+# give the binary its own target list (RELEASING.md); nothing else.
+publish = false
+
+[package.metadata.dist]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gv-web"
+path = "src/main.rs"
+
+[dependencies]
+galata-vault = { workspace = true, features = ["web"] }
+anyhow.workspace = true

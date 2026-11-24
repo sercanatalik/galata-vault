@@ -19,6 +19,9 @@ features = ["ui"]
 [features]
 default = []
 ui = ["galata-vault/ui"]
+# Only for the tests of the hosted UI (tests/cli_web.rs): gv itself has no
+# hosted command.
+web = ["galata-vault/web"]
 
 [lints]
 workspace = true
@@ -50,3 +53,7 @@ ureq.workspace = true
 [[test]]
 name = "cli_ui"
 required-features = ["ui"]
+
+[[test]]
+name = "cli_web"
+required-features = ["web"]

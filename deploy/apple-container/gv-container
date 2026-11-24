@@ -1,0 +1,187 @@
+#!/bin/bash
+# gv-server and gv-web in an Apple container on this Mac, with this Mac's
+# Tailscale in front. See README.md beside this file.
+#
+#   gv-container build      build the image from this checkout
+#   gv-container config     write web.toml from this Mac's Tailscale identity
+#   gv-container init       create the sealed key store (asks for the passphrase)
+#   gv-container up         start the container and point `tailscale serve` at it
+#   gv-container down       stop both
+#   gv-container status     what is running, and what is served
+#   gv-container check      run `gv-web check` in the image
+#   gv-container logs       the container's log
+#   gv-container launchd    print a LaunchAgent that runs `up` at login
+#
+# Everything it keeps is under $GV_CONTAINER_HOME (default ~/.galata-vault).
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+HOME_DIR="${GV_CONTAINER_HOME:-$HOME/.galata-vault}"
+IMAGE="${GV_CONTAINER_IMAGE:-galata-vault}"
+NAME="${GV_CONTAINER_NAME:-galata-vault}"
+SERVER_PORT="${GV_SERVER_HTTPS_PORT:-443}"
+WEB_PORT="${GV_WEB_HTTPS_PORT:-8443}"
+
+# The CLI on PATH, or the one inside the Mac app.
+TAILSCALE="$(type -P tailscale || true)"
+[[ -n "$TAILSCALE" ]] || TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+tailscale() { "$TAILSCALE" "$@"; }
+
+die() { echo "gv-container: $*" >&2; exit 1; }
+
+# This Mac's ts.net name and the login it is signed in as.
+identity() {
+    tailscale status --json | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+if d.get("BackendState") != "Running":
+    sys.exit("Tailscale is not running on this Mac")
+names = d.get("CertDomains") or []
+if not names:
+    sys.exit("this tailnet has no HTTPS certificates: enable MagicDNS and HTTPS in the admin console")
+me = d["Self"]
+print(names[0])
+print(d["User"][str(me["UserID"])]["LoginName"])
+'
+}
+
+running() { container list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qx "$NAME"; }
+
+mounts() {
+    printf '%s\n' -v "$HOME_DIR/config:/etc/galata-vault" -v "$HOME_DIR/data:/var/lib/galata-vault"
+}
+
+write_config() {
+    local out="$HOME_DIR/config/web.toml"
+    [[ -e "$out" ]] && { echo "config: $out exists; left as it is"; return; }
+    local id host login
+    id="$(identity 2>&1)" || die "cannot read this Mac's Tailscale identity: $id"
+    host="$(sed -n 1p <<<"$id")"; login="$(sed -n 2p <<<"$id")"
+    local origin="https://$host"
+    [[ "$WEB_PORT" == 443 ]] || origin="$origin:$WEB_PORT"
+    local server="https://$host"
+    [[ "$SERVER_PORT" == 443 ]] || server="$server:$SERVER_PORT"
+    mkdir -p "$HOME_DIR/config"
+    cat >"$out" <<EOF
+# gv-web, in the container. Written by gv-container; yours to edit.
+origin   = "$origin"
+allow    = ["$login"]
+data_dir = "/var/lib/galata-vault/gv-web"
+server   = "$server"
+# The vault server is in the same container: reach it over loopback. A
+# container cannot reach this Mac's ts.net name, and has no need to.
+server_connect = "http://127.0.0.1:8750"
+EOF
+    chmod 600 "$out"
+    echo "config: wrote $out (allow: the login this Mac is signed in as)"
+}
+
+prepare() {
+    mkdir -p "$HOME_DIR/config" "$HOME_DIR/data"
+    chmod 700 "$HOME_DIR" "$HOME_DIR/data"
+}
+
+case "${1:-}" in
+    build)
+        cd "$ROOT"
+        container build -t "$IMAGE" -f deploy/apple-container/Containerfile .
+        ;;
+    config)
+        prepare
+        write_config
+        ;;
+    check)
+        prepare
+        write_config
+        # shellcheck disable=SC2046
+        container run --rm $(mounts) "$IMAGE" gv-web check --config /etc/galata-vault/web.toml
+        ;;
+    init)
+        prepare
+        write_config
+        running && die "the container is running, and holds the data directory: \`gv-container down\` first"
+        [[ -t 0 ]] || die "init needs a terminal: the passphrase is typed here, and nowhere else"
+        # shellcheck disable=SC2046
+        container run --rm -it $(mounts) "$IMAGE" gv-web init --config /etc/galata-vault/web.toml
+        ;;
+    up)
+        prepare
+        write_config
+        [[ -e "$HOME_DIR/data/gv-web/keys.age" ]] \
+            || die "no sealed key store yet: run \`gv-container init\` in a terminal first"
+        if running; then
+            echo "container: $NAME is already running"
+        else
+            container delete "$NAME" >/dev/null 2>&1 || true
+            # Published on this Mac's loopback only: `tailscale serve` is
+            # what faces the tailnet, and nothing else on the network may.
+            # shellcheck disable=SC2046
+            container run -d --name "$NAME" -m 1G \
+                -p "127.0.0.1:8750:18750" -p "127.0.0.1:8751:18751" \
+                $(mounts) "$IMAGE" >/dev/null
+            echo "container: $NAME started"
+        fi
+        tailscale serve --bg --https="$SERVER_PORT" http://127.0.0.1:8750 >/dev/null
+        tailscale serve --bg --https="$WEB_PORT" http://127.0.0.1:8751 >/dev/null
+        tailscale serve status
+        echo
+        echo "It starts sealed. Open $(sed -n 's/^origin *= *"\(.*\)"/\1/p' "$HOME_DIR/config/web.toml") and unseal."
+        ;;
+    down)
+        tailscale serve --https="$WEB_PORT" off >/dev/null 2>&1 || true
+        tailscale serve --https="$SERVER_PORT" off >/dev/null 2>&1 || true
+        container stop "$NAME" >/dev/null 2>&1 || true
+        container delete "$NAME" >/dev/null 2>&1 || true
+        echo "stopped: the keys are sealed, and nothing is served"
+        ;;
+    status)
+        if running; then echo "container: $NAME is running"; else echo "container: $NAME is not running"; fi
+        if [[ -e "$HOME_DIR/data/gv-web/keys.age" ]]; then echo "sealed store: initialised"; else echo "sealed store: not initialised"; fi
+        tailscale serve status
+        ;;
+    logs)
+        container logs "$NAME"
+        ;;
+    launchd)
+        cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Starts the galata-vault container at login. It comes up sealed. Install:
+    $HERE/gv-container launchd > ~/Library/LaunchAgents/io.galata-vault.container.plist
+    launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/io.galata-vault.container.plist
+  The \`container\` system service must itself start at login
+  (\`container system start\`).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.galata-vault.container</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HERE/gv-container</string>
+    <string>up</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    <key>GV_CONTAINER_HOME</key>
+    <string>$HOME_DIR</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>$HOME_DIR/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME_DIR/launchd.log</string>
+</dict>
+</plist>
+EOF
+        ;;
+    *)
+        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        exit 2
+        ;;
+esac

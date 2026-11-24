@@ -1,0 +1,21 @@
+
+/* gv-web: what the hosted shell adds to the stylesheet above. */
+.t-configs .th, .t-configs .trow { grid-template-columns: minmax(0, 1.6fr) 90px 56px 120px 72px 96px; }
+.t-keys .th, .t-keys .trow { grid-template-columns: minmax(0, 1.2fr) 130px minmax(0, 2fr) 110px; }
+.t-activity .th, .t-activity .trow { grid-template-columns: 150px minmax(0, 1.7fr) 70px 120px minmax(0, 1.8fr) minmax(0, 1.1fr); }
+.trow.on { background: var(--panel); }
+.chips.first { padding-top: 10px; padding-bottom: 10px; }
+a.chip { text-decoration: none; color: inherit; }
+.cf.stack { flex-direction: column; align-items: stretch; gap: 10px; }
+.cf.stack .inline { flex-wrap: wrap; }
+.editor { display: grid; gap: 10px; padding: 12px; border-top: 1px solid var(--border); }
+textarea.input.doc { width: 100%; min-height: 120px; line-height: 1.5; tab-size: 2; white-space: pre; overflow: auto; }
+.dialog.wide { width: min(720px, calc(100vw - 32px)); }
+.field.grow { flex: 1; }
+.stepup-lines { display: grid; gap: 4px; background: var(--panel); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tokenbox { display: grid; gap: 10px; background: var(--panel); }
+.tokenbox [data-token-value] { overflow-wrap: anywhere; user-select: all; }
+form.state { display: grid; }
+form.state .df { display: flex; justify-content: flex-end; background: none; border: 0; padding: 0; margin: 0; }
+.state-page .top-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.rail .cf { flex-wrap: wrap; row-gap: 6px; }

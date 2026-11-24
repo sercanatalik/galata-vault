@@ -143,6 +143,29 @@ This actor is close to "a compromised unlocked client", which is out of scope:
 the protections that remain are those against a malicious server, and they
 last only while the process cannot read the user's keys.
 
+### The hosted UI, `gv-web`
+
+`gv-web` is a client that holds owner keys on an always-on host, sealed
+under a passphrase and unsealed for one browser session at a time. Nothing
+above changes: `gv-server` is as blind with it as without it. These rows are
+about the host that runs `gv-web`. The browser-side rows, and the test
+behind each control, are in [hosted-ui.md](hosted-ui.md).
+
+| Who | | What | Enforced by |
+|---|---|---|---|
+| someone with a copy of the host's disk or backup, while sealed | cannot | recover an owner key without the passphrase | cryptography: keys are on disk only inside one age passphrase (scrypt) file |
+| the same | can | guess the passphrase offline, at scrypt's cost per guess, with no throttle | nothing but the passphrase's strength |
+| the same | can | read project, environment, secret and config names from the owner state and the activity log | nothing: they are in clear in the 0700 data directory |
+| root on the host, while unsealed | can | read every held key from memory, and so own every project the host holds a key for | nothing: holding the key is ownership. Limited by sealing when idle, and by holding delegation kits rather than project keys |
+| root on the host, while sealed | can | wait for the next unseal, replace the binary or the pages, or log the passphrase | nothing: the host is trusted with the passphrase |
+| a tailnet peer who is not on the allow-list | cannot | get a page, an asset or an error with content | `gv-web` policy: the `Tailscale-User-Login` header against a required allow-list, checked before routing |
+| a tailnet peer on the allow-list, without the passphrase | cannot | get any vault data or start a session | `gv-web` policy: unseal is the only way to a session; attempts are throttled across restarts |
+| a process on the host, as another user | cannot | read the sealed file, the state or the log | the operating system: the data directory is 0700, checked at start |
+| a process on the host, as any user | can | forge the identity header by connecting to the loopback port, and so reach the unlock page | nothing: it then needs the passphrase |
+| a script in the page | can | read what the page shows, and the passphrase as it is typed, and then answer a step-up | nothing but the absence of such a script: a strict CSP and escaped templates. A passkey step-up would close this, and is not built |
+| a script in the page, without the passphrase | cannot | mint, revoke, rotate, delete an environment, or add or remove a key | `gv-web` policy: the operation is held server-side and performed only after the step-up |
+| anyone, through the UI | cannot | export a key or a kit, create a project, or rekey | `gv-web` has no such route |
+
 ### A network attacker
 
 | | What | Enforced by |
@@ -163,6 +186,9 @@ last only while the process cannot read the user's keys.
 - Post-quantum attackers: X25519 and Ed25519 throughout.
 - The local UI's browser-side risks, which have their own review
   (`docs/local-ui.md`).
+- The hosted UI's browser-side risks (a compromised browser or extension on
+  the viewer's device, values in page memory), which have theirs
+  (`docs/hosted-ui.md`).
 
 ## Residual metadata
 
@@ -225,6 +251,8 @@ no external witness. So:
 | The server cannot decrypt, substitute a key, forge a record or rewrite the tree unnoticed. | malicious server rows; tree: the children record row |
 | The server build cannot link decryption code. | stolen dump and malicious server rows; ARCHITECTURE.md invariants (`scripts/check-server-linkage.sh`) |
 | The MCP server cannot read or write values. | `meta` and MCP rows |
+| "The server cannot decrypt" is about `gv-server`; `gv-web` can, while unsealed. | the hosted UI rows; ARCHITECTURE.md layer rule (`scripts/check-linkage.sh` keeps `web` out of `server`) |
+| `gv-web` keeps owner keys encrypted at rest and usable only while unsealed. | the hosted UI rows: stolen disk while sealed, root while unsealed |
 | Names are hidden too. | malicious server: cannot read a record name; residual metadata (indexes are visible) |
 | The audit chain is verified by the client against the last head it saw. | malicious server: cannot roll back past a pinned head; "Rollback and fork" for what remains |
 | Environments are a one-way key tree; a subtree's key gives nothing above it. | not an actor limit: the key schedule (`docs/spec/keys.md#4`); a delegation-kit holder is the owner of its subtree, and of nothing above it |

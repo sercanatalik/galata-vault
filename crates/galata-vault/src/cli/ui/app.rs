@@ -23,8 +23,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::Timings;
 use super::clip::{Clip, Clipboard, TOOLS};
-use super::pages::{self, Cmp, CmpRow, Frame, RailEnv, RailProject};
 use super::web::{self, Req, Resp};
+use crate::browser::pages::{self, Cmp, CmpRow, Frame, Shell};
 use crate::cli::branding::Branding;
 use crate::cli::context::describe;
 use crate::cli::secrets::{conflict_text, refuse_reserved};
@@ -354,7 +354,7 @@ impl App {
     // ---------------------------------------------------------- HTTP
 
     fn serve(&mut self, mut raw: tiny_http::Request) {
-        let resp = match Req::read(&mut raw) {
+        let resp = match web::read(&mut raw) {
             Ok(req) => self.route(&req),
             Err(status) => Resp::empty(status),
         };
@@ -523,50 +523,16 @@ impl App {
     }
 
     fn frame(&self, active: Option<&EnvPath>) -> Frame {
-        let mut rail = Vec::new();
-        for (name, p) in &self.owner.state().projects {
-            let key = if p.held.iter().any(|h| h == name) {
-                "project key"
-            } else if p.held.is_empty() {
-                "no key"
-            } else {
-                "environment kit"
-            };
-            let mut root = None;
-            let mut envs = Vec::new();
-            for (path, node) in &p.tree {
-                let Ok(parsed) = path.parse::<EnvPath>() else {
-                    continue;
-                };
-                let env = RailEnv {
-                    path: path.clone(),
-                    label: parsed.last().as_str().to_owned(),
-                    depth: parsed.depth(),
-                    kit: p.held.contains(path) && !parsed.is_project(),
-                    rekeyed: node.sealed,
-                    vault: short(&node.vault_id.to_hex()).to_owned(),
-                };
-                if parsed.is_project() {
-                    root = Some(env);
-                } else {
-                    envs.push(env);
-                }
-            }
-            rail.push(RailProject {
-                name: name.clone(),
-                key,
-                root,
-                envs,
-            });
-        }
         Frame {
             bin: self.branding.bin_name,
-            rail,
+            rail: pages::rail_from(self.owner.state()),
             active: active.map(ToString::to_string),
-            server: active
-                .and_then(|a| self.owner.state().project(a).ok())
-                .map(|p| p.server.clone()),
-            idle: minutes(self.t.idle),
+            shell: Shell::Local {
+                server: active
+                    .and_then(|a| self.owner.state().project(a).ok())
+                    .map(|p| p.server.clone()),
+                idle: minutes(self.t.idle),
+            },
         }
     }
 

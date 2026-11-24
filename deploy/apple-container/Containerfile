@@ -1,0 +1,18 @@
+# gv-server and gv-web in one image, for Apple's `container` on a Mac that is
+# on the tailnet (deploy/apple-container/README.md). Build from the
+# repository root:
+#   container build -t galata-vault -f deploy/apple-container/Containerfile .
+FROM rust:1.98.1-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p gv-server -p gv-web
+
+FROM debian:bookworm-slim
+# socat is the one thing here that listens off loopback: both services refuse
+# to (entrypoint.sh says what it forwards, and from whom).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends socat ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/gv-server /src/target/release/gv-web /usr/local/bin/
+COPY deploy/apple-container/entrypoint.sh /usr/local/bin/gv-entrypoint
+ENTRYPOINT ["/usr/local/bin/gv-entrypoint"]

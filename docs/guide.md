@@ -256,6 +256,34 @@ decrypt.
 The UI's threat model and manual checklist are in
 [docs/local-ui.md](local-ui.md).
 
+## A hosted UI: `gv-web`
+
+`gv-web` serves the same pages from one always-on host on a Tailscale
+network, so you can reach the vault from any of your devices. It is a
+separate binary, and it changes what the host is trusted with: read
+[docs/hosted-ui.md](hosted-ui.md) before running it.
+
+- **Two gates.** Only the Tailscale logins you list may open it, and then
+  only the passphrase unseals it.
+- **Keys are sealed at rest.** They sit in one file encrypted under the
+  passphrase, and are in memory only while a session has it unsealed. It
+  seals after 15 minutes idle, when you press `lock`, and whenever the
+  service stops.
+- **The passphrase decides.** Minting a token, revoking one, rotating a
+  vault, deleting an environment and adding or removing a key each ask for
+  it again, and show what will be done first.
+- **Reveal and copy both reach the page.** The host has no clipboard that is
+  yours, so copy goes through your browser. A minted token is shown once,
+  to copy or download.
+- **Keys arrive as kits.** Upload a delegation kit for the subtree the host
+  needs (`gv key export <path>`), not the project's recovery kit: what the
+  host holds is what a compromise of it costs.
+- **What it cannot protect:** while it is unsealed, root on the host can read
+  the keys. The vault server still cannot decrypt.
+- **Key custody stays in the CLI**, as with `gv ui`.
+
+Setting it up is in [deploy/README.md](../deploy/README.md#on-a-tailnet).
+
 ## For AI agents: metadata only
 
 `gv mcp setup acme` mints one `meta` token per environment. `gv mcp` then

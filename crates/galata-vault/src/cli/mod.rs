@@ -52,23 +52,23 @@
 //! the one that must never put a value on a command line, in a log, or in a
 //! file it did not create with mode 0600.
 
-mod branding;
+pub(crate) mod branding;
 mod command_line;
 mod config;
 mod configs;
-mod context;
-mod fsutil;
+pub(crate) mod context;
+pub(crate) mod fsutil;
 mod keystore;
 mod kit;
 mod mcp;
 mod projects;
-mod secrets;
+pub(crate) mod secrets;
 mod select;
 mod style;
 mod tokens;
 #[cfg(feature = "ui")]
 pub mod ui;
-mod util;
+pub(crate) mod util;
 
 use std::ffi::OsString;
 

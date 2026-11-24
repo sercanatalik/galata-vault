@@ -12,6 +12,39 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Added
+
+- **`gv-web`: the vault UI for one always-on host on a Tailscale network.**
+  A new binary beside `gv-server`, serving the pages of `gv ui` behind
+  `tailscale serve`. It admits only the Tailscale logins on a required
+  allow-list. Owner keys are kept in one file encrypted under a passphrase
+  (age, scrypt) and are in memory only while a browser session has it
+  unsealed; it seals after 15 minutes idle, on lock, and on stop. Minting,
+  revoking, rotating, deleting an environment and adding or removing a key
+  each wait for the passphrase again, and perform the operation as the
+  service holds it, whatever the confirming request carries. Keys are added
+  by uploading a kit; a minted token is shown once in the browser; config
+  documents can be viewed and edited; an activity log records who did what.
+  `gv-web init` sets the first passphrase at the host's terminal, and
+  `gv-web check` validates a configuration. `server_connect` lets it dial
+  a vault server on the same host over loopback while kits keep the
+  server's public name, and `deploy/apple-container/` runs both services in
+  an Apple container on a Mac. See
+  [docs/hosted-ui.md](docs/hosted-ui.md) and
+  [deploy/README.md](deploy/README.md#on-a-tailnet).
+
+### Changed
+
+- **"The server cannot decrypt" is now stated as a claim about `gv-server`.**
+  It always was; `gv-web` makes the distinction matter. A host running
+  `gv-web` can decrypt while it is unsealed, and so can root on that host.
+  `gv-server` is unchanged, and `scripts/check-linkage.sh` now also fails if
+  the server feature set links the page crates or a serving module names
+  the hosted UI.
+- `gv ui`'s page templates and assets moved to a module it shares with
+  `gv-web`. Its pages render byte for byte as before, and its behaviour is
+  unchanged.
+
 ## [0.5.1] - 2026-11-16
 
 ### Security

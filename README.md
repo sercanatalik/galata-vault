@@ -137,6 +137,24 @@ substitute a key, forge or move a record, or rewrite the tree unnoticed.
 [docs/threat-model.md](docs/threat-model.md) says what each actor can and
 cannot do.
 
+That claim is about `gv-server`. `gv-web`, the optional hosted UI below, is
+a different process: it holds owner keys, and while someone has it unsealed
+it can decrypt.
+
+### `gv-web`: the UI on a host you run
+
+`gv-web` is `gv ui` for one always-on host on a
+[Tailscale](https://tailscale.com) network: the same pages, served behind
+`tailscale serve` to an allow-list of Tailscale logins. Owner keys sit in one
+file encrypted under a passphrase and are in memory only while a session has
+it unsealed; it seals again after 15 minutes idle. Minting, revoking,
+rotating and deleting each ask for the passphrase again. It is built from
+this repository (`cargo build --release -p gv-web`) and is not yet part of a
+release. **A host that runs it can decrypt while it is unsealed**:
+[docs/hosted-ui.md](docs/hosted-ui.md) says what that costs and what limits
+it, and [deploy/README.md](deploy/README.md#on-a-tailnet) how to run
+`gv-server` on a tailnet with or without it.
+
 `gv-server local` needs no configuration and listens on loopback. For other
 machines you trust, run a configured `gv-server` behind a TLS-terminating
 proxy: [deploy/README.md](deploy/README.md).

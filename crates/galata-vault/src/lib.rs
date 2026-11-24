@@ -47,6 +47,8 @@ pub mod server;
 pub mod server_core;
 
 // The two binaries' libraries; crates/gv and crates/gv-mcp wrap them.
+#[cfg(any(feature = "ui", feature = "web"))]
+pub(crate) mod browser;
 #[cfg(feature = "cli")]
 pub mod cli;
 #[cfg(feature = "mcp")]
@@ -70,6 +72,10 @@ mod token;
 mod value;
 #[cfg(feature = "sdk")]
 mod vault;
+// The hosted UI, which crates/gv-web turns into gv-web. It holds owner keys
+// (sealed at rest), so it is everything `server` is not.
+#[cfg(feature = "web")]
+pub mod web;
 
 #[cfg(feature = "sdk")]
 pub use crate::client::{

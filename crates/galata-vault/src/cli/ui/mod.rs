@@ -12,7 +12,6 @@
 
 mod app;
 mod clip;
-mod pages;
 mod web;
 
 use std::io::{BufRead, IsTerminal, Write};

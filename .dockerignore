@@ -1,0 +1,11 @@
+# The image build (deploy/apple-container/Containerfile) needs the workspace
+# sources and nothing else.
+target
+.git
+.github
+.agents
+.claude
+openspec
+site
+docs/images
+**/*.gvkit

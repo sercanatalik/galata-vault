@@ -1406,6 +1406,8 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "keyring",
  "maud",
  "proptest",
@@ -1578,6 +1580,14 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "zeroize",
+]
+
+[[package]]
+name = "gv-web"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "galata-vault",
 ]
 
 [[package]]

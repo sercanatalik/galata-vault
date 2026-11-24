@@ -52,7 +52,7 @@ run "build (galata-vault, embedded without http)" \
 # the feature. `adversary-plant` is deliberately NOT in this set: it disables
 # the descriptor-signature check, and only scripts/adversary-plant.sh may
 # turn it on.
-run "tests" cargo test --workspace --exclude gv-py --features gv/ui,galata-vault/ui,galata-vault/server,galata-vault/mcp,galata-vault/embedded,galata-vault/test-util,galata-vault/vectors
+run "tests" cargo test --workspace --exclude gv-py --features gv/ui,gv/web,galata-vault/ui,galata-vault/web,galata-vault/server,galata-vault/mcp,galata-vault/embedded,galata-vault/test-util,galata-vault/vectors
 run "tests (the cli module without ui)" cargo test -p galata-vault --lib --features cli
 # The embedded backend (the conformance list over both transports) runs only
 # with its feature.
@@ -62,7 +62,7 @@ run "tests (gv-conformance, embedded target)" cargo test -p gv-conformance --fea
 # forges, replays and rolls back. Also part of "tests"; named here so a
 # regression shows up as what it is. The Python half runs in the suite below.
 run "adversarial harness (malicious server vs the SDK, gv and gv-mcp)" \
-    cargo test -p galata-vault -p gv -p gv-mcp --features gv/ui,galata-vault/ui,galata-vault/server,galata-vault/mcp,galata-vault/embedded,galata-vault/test-util,galata-vault/vectors --test adversary --test cli_adversary --test mcp_adversary
+    cargo test -p galata-vault -p gv -p gv-mcp --features gv/ui,gv/web,galata-vault/ui,galata-vault/web,galata-vault/server,galata-vault/mcp,galata-vault/embedded,galata-vault/test-util,galata-vault/vectors --test adversary --test cli_adversary --test mcp_adversary
 # The harness proved able to fail, as the guards are below: with the SDK's
 # descriptor-signature check planted away (debug builds only), the
 # key-substitution tests must fail, and a release build must refuse the plant.

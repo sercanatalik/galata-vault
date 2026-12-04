@@ -37,6 +37,17 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      # The gate builds the workspace several ways (debug, every feature,
+      # each packaged crate, and a release wheel), and together they no
+      # longer fit beside what the runner image ships: the wheel build, which
+      # comes last, ran out of disk. None of these toolchains is used here.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h / | tail -1
+
       # The toolchain comes from rust-toolchain.toml (1.98.1, with rustfmt and
       # clippy); rustup installs it on the first cargo invocation.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -63,6 +74,11 @@ jobs:
 
       - name: Run the gate
         run: ./scripts/check-all.sh
+
+      # How close the gate came to the limit, whether it passed or not.
+      - name: Disk left
+        if: always()
+        run: df -h / | tail -1; du -sh target 2>/dev/null || true
 
   semver:
     name: Public API against semver

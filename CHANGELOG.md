@@ -12,6 +12,13 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Security
+
+- **`rmcp` 3.12.1 (the MCP server), which no longer needs `chrono`.**
+  `chrono` was marked unmaintained (RUSTSEC-2026-0543) and was linked only
+  through `rmcp`; it is out of the dependency tree, with `jiff` in its
+  place.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

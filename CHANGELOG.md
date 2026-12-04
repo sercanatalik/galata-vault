@@ -33,8 +33,40 @@ marker guarantees.
   [docs/hosted-ui.md](docs/hosted-ui.md) and
   [deploy/README.md](deploy/README.md#on-a-tailnet).
 
+- **`gv-web`: a keyring per Tailscale login.** Each login on `allow` has its
+  own sealed key store, passphrase, owner state, wrong-passphrase count,
+  applications and activity log, under `data_dir/users/`, and reaches no
+  other login's. A login creates its keyring in the browser;
+  `gv-web init --login <login>` does the same at the host's terminal.
+  Refused identities are recorded in the host's own `refusals.log`. A data
+  directory from before, with one keyring at its top, is refused until
+  `gv-web adopt --login <login>` carries it over: nothing is re-encrypted
+  and the same passphrase unseals it.
+- **`gv-web`: create a project in the browser.** The project's key is
+  generated on the host after a step-up; its recovery kit is handed to the
+  browser once, as a download; and the vault is created and the key sealed
+  only after the kit was downloaded and a second step-up confirms it is
+  stored. An abandoned creation leaves nothing. Exporting a key or a kit of
+  anything that exists, and rekey, are still not offered.
+- **`gv enroll`, and an Apps page in `gv-web`.** An application host runs
+  `gv enroll --at <address> --name <app> --out <file>` and shows a code; a
+  person compares the code on the Apps page, chooses the environment, scope,
+  names and lifetime, and approves behind a step-up. The token reaches the
+  host encrypted to a key made there for that request and is written at
+  mode 0600: it is shown in no page and printed nowhere. `--replace` asks
+  for a replacement, and the old token is revoked without rotating once the
+  new one is in place. `gv-web` serves enrolment on a listener of its own
+  (`enroll_origin`, `enroll_listen`), off unless configured, so application
+  hosts need no access to the UI. The Apps page lists each application's
+  grant and its token's expiry.
+- The owner API can hold an init apart from its `Owner`
+  (`PendingInit::hold`, `Owner::finish_init`), for a caller that hands the
+  recovery kit over in one request and hears it was stored in another.
+
 ### Changed
 
+- **`gv-web init` takes `--login`**, and no longer sets a passphrase for the
+  whole host.
 - **"The server cannot decrypt" is now stated as a claim about `gv-server`.**
   It always was; `gv-web` makes the distinction matter. A host running
   `gv-web` can decrypt while it is unsealed, and so can root on that host.
@@ -60,6 +92,13 @@ marker guarantees.
   constructs; and four crates that are unmaintained rather than vulnerable
   (`basic-toml`, build-time only, and three merged into `zbus` 6, which the
   Linux keychain backend has not reached).
+- **`curve25519-dalek` 5.1.0 and `pin-project-lite` 0.2.19.** The first
+  fixes RUSTSEC-2026-0620, wrong scalar multiplication in the AVX-512
+  backend, for the copy `ed25519-dalek` uses; the second replaces a yanked
+  release. A 4.1.3 copy remains, required by `crypto_box` 0.9 and by age's
+  `x25519-dalek` 2, with no fixed 4.x release. It is ignored by name in
+  `deny.toml`: in 4.1.3 that backend is compiled only by a nightly
+  compiler, and the toolchain is pinned to a stable one.
 
 ### Fixed
 

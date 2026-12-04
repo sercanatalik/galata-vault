@@ -554,7 +554,7 @@ impl App {
                 ));
             }
         }
-        Ok(pages::projects(&self.frame(None), &warnings))
+        Ok(pages::projects(&self.frame(None), &warnings, None))
     }
 
     fn secrets_page(&mut self, env: &EnvPath, req: &Req) -> anyhow::Result<Markup> {

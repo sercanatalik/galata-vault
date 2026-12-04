@@ -78,6 +78,13 @@ rest, on top of its passphrase.
 
 ## Not done here
 
+- No enrolment port. `gv-container` publishes the vault server and the UI
+  only. To let application hosts run `gv enroll`, add
+  `enroll_origin = "https://<this Mac>.<tailnet>.ts.net:8444"` and
+  `enroll_listen = "127.0.0.1:8752"` to `config/web.toml`, publish the
+  container's port 8752 on this Mac's loopback as the script does for 8750
+  and 8751, and run `tailscale serve --bg --https=8444 http://127.0.0.1:8752`
+  ([deploy/README.md](../README.md#on-a-tailnet), step 3).
 - No ACL change: who can reach ports 443 and 8443 on this Mac is your
   tailnet's policy. `gv-web` admits only the logins in `allow` either way.
 - The container does not restart itself if it stops; the LaunchAgent starts

@@ -451,6 +451,7 @@ fn rail(f: &Frame) -> Markup {
                 a.btn.xs.outline href="/projects" { "all environments" }
                 @if f.hosted() {
                     a.btn.xs.outline href="/keys" { (icon(KEY)) "keys" }
+                    a.btn.xs.outline href="/apps" { (icon(TERMINAL)) "apps" }
                     a.btn.xs.outline href="/activity" { (icon(HISTORY)) "activity" }
                 }
             }
@@ -979,15 +980,26 @@ pub fn compare(
     layout(f, env, crumb(env), body)
 }
 
-pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
+/// A project the hosted UI is creating: its key and kit exist, and nothing
+/// else does until the kit is confirmed stored.
+pub struct PendingProject {
+    pub id: u64,
+    pub name: String,
+    /// The kit was handed to the browser. It is handed over once.
+    pub taken: bool,
+    /// Seconds until the key and kit are dropped.
+    pub lapses_in: u64,
+}
+
+pub fn projects(f: &Frame, warnings: &[String], pending: Option<&PendingProject>) -> Markup {
     let body = html! {
         section.card.panel {
             div.ch {
                 @if f.hosted() {
-                    div.ct { "projects on this host" }
-                    div.cd { "a project key or an environment kit sits in the sealed store; every environment below a held key is derived on use, never stored" }
+                    div.ct { "projects in your keyring" }
+                    div.cd { "a project key or an environment kit sits in your sealed store; every environment below a held key is derived on use, never stored" }
                     div.ca {
-                        span.muted.small { "creating a project, exporting a kit and rekey stay in the CLI · " a href="/keys" { "keys held here" } }
+                        span.muted.small { "exporting a kit and rekey stay in the CLI · " a href="/keys" { "keys held here" } }
                     }
                 } @else {
                     div.ct { "projects on this machine" }
@@ -1001,6 +1013,31 @@ pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
             }
             @for w in warnings {
                 div.pad { div.alert.amber { (icon(ALERT)) div.at { "rediscovery failed" } div.ad { (w) } } }
+            }
+            @if let Some(p) = pending {
+                @let body = json!({ "id": p.id }).to_string();
+                div.pad.first data-pending-project {
+                    div.alert.amber {
+                        (icon(KEY))
+                        div.at { "the project " (p.name) " does not exist yet" }
+                        div.ad {
+                            "its key was generated on this host, and its recovery kit is the only copy of that key you will ever be handed. download the kit, store it where you keep such things, then confirm. nothing is on the server or in your keyring until you do, and the key is dropped in " (clock(p.lapses_in)) " if you do not."
+                        }
+                    }
+                    div.row.kit-steps {
+                        button.btn.xs type="button" data-kit-download=(p.id) hidden[p.taken] { "1 · download the recovery kit" }
+                        span.muted.small data-kit-taken hidden[!p.taken] { "the kit was handed to this browser, once" }
+                        button.btn.xs type="button" data-kit-stored hidden[!p.taken]
+                            data-confirm-api="/api/project/stored" data-body=(body) {
+                            "2 · the kit is stored: create " (p.name)
+                        }
+                        button.btn.xs.ghost.danger type="button"
+                            data-api="/api/project/cancel" data-body=(body)
+                            data-ask=(format!("Cancel creating {}? Nothing has been created; a kit you downloaded will open nothing.", p.name)) {
+                            "cancel"
+                        }
+                    }
+                }
             }
             div.grid.t-projects {
                 div.th { div { "path" } div { "key" } div { "vault" } div {} }
@@ -1038,11 +1075,18 @@ pub fn projects(f: &Frame, warnings: &[String]) -> Markup {
                     }
                 }
             }
-            div.cf {
+            div.cf.stack[f.hosted()] {
                 form.inline data-form="/api/env/add" {
                     input.input.sm name="path" placeholder="project/environment" required autocomplete="off" spellcheck="false";
                     button.btn.xs type="submit" { (icon(PLUS)) "add environment" }
                     span.muted.small { "creating runs a short proof-of-work" }
+                }
+                @if f.hosted() {
+                    form.inline data-confirm-form="/api/project/create" {
+                        input.input.sm name="name" placeholder="new-project" required autocomplete="off" spellcheck="false";
+                        button.btn.xs.outline type="submit" { (icon(PLUS)) "new project" }
+                        span.muted.small { "its recovery kit is handed to this browser once, before anything is created · no key of a project that exists ever leaves this host" }
+                    }
                 }
             }
         }
@@ -1126,7 +1170,7 @@ mod tests {
         let cases: [(&str, String); 6] = [
             (
                 include_str!("testdata/local-projects.html"),
-                projects(&f, &["w".into()]).into_string(),
+                projects(&f, &["w".into()], None).into_string(),
             ),
             (
                 include_str!("testdata/local-secrets.html"),

@@ -27,6 +27,28 @@ use crate::browser::http::{HEADERS, MAX_BODY, Req, Resp};
 pub struct Job {
     pub req: Req,
     pub reply: oneshot::Sender<Resp>,
+    /// Which listener it arrived at.
+    pub door: Door,
+}
+
+/// The two listeners. They share nothing but the thread that answers: the
+/// enrolment door serves no page and reads no identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Door {
+    /// Pages, for allow-listed logins.
+    Ui,
+    /// Enrolment requests, from application hosts.
+    Enroll,
+}
+
+impl Door {
+    /// The largest body read at this door.
+    fn max_body(self) -> usize {
+        match self {
+            Door::Ui => MAX_BODY,
+            Door::Enroll => crate::enroll::MAX_BODY,
+        }
+    }
 }
 
 /// How long a client may take.
@@ -85,9 +107,11 @@ async fn handle(
     request: Request<Incoming>,
     jobs: Sender<Job>,
     limits: Limits,
+    door: Door,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
     let (parts, body) = request.into_parts();
-    let collected = tokio::time::timeout(limits.body, Limited::new(body, MAX_BODY).collect()).await;
+    let collected =
+        tokio::time::timeout(limits.body, Limited::new(body, door.max_body()).collect()).await;
     let body = match collected {
         Ok(Ok(b)) => Zeroizing::new(b.to_bytes().to_vec()),
         // Over the limit, or the client broke off.
@@ -125,7 +149,7 @@ async fn handle(
         Err(status) => return Ok(respond(Resp::empty(status))),
     };
     let (reply, answer) = oneshot::channel();
-    if jobs.send(Job { req, reply }).is_err() {
+    if jobs.send(Job { req, reply, door }).is_err() {
         return Ok(respond(Resp::empty(503)));
     }
     Ok(respond(answer.await.unwrap_or_else(|_| Resp::empty(503))))
@@ -138,6 +162,7 @@ pub async fn serve(
     jobs: Sender<Job>,
     limits: Limits,
     mut stop: watch::Receiver<bool>,
+    door: Door,
 ) {
     loop {
         let accepted = tokio::select! {
@@ -152,7 +177,7 @@ pub async fn serve(
         let jobs = jobs.clone();
         let mut stop = stop.clone();
         tokio::spawn(async move {
-            let service = service_fn(move |request| handle(request, jobs.clone(), limits));
+            let service = service_fn(move |request| handle(request, jobs.clone(), limits, door));
             let mut http = hyper::server::conn::http1::Builder::new();
             http.timer(TokioTimer::new())
                 .header_read_timeout(limits.headers)

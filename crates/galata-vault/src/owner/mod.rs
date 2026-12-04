@@ -1063,8 +1063,90 @@ impl PendingInit<'_> {
             path,
             server,
             key,
-            kit: _,
+            kit,
         } = self;
+        owner.finish_init(HeldInit {
+            path,
+            server,
+            key,
+            kit,
+        })
+    }
+
+    /// Let go of the [`Owner`], keeping the key and the kit. For a caller
+    /// that cannot keep a borrow while the kit is being stored: a service
+    /// that hands the kit over in one request and hears that it was stored
+    /// in another. Finish with [`Owner::finish_init`]; a dropped
+    /// [`HeldInit`] leaves no trace, as a dropped `PendingInit` does.
+    pub fn hold(self) -> HeldInit {
+        let PendingInit {
+            owner: _,
+            path,
+            server,
+            key,
+            kit,
+        } = self;
+        HeldInit {
+            path,
+            server,
+            key,
+            kit,
+        }
+    }
+}
+
+/// A project being initialised, held apart from the [`Owner`] that began it
+/// ([`PendingInit::hold`]). Its key exists and its recovery kit can be
+/// rendered; nothing is on the server or in a key store.
+pub struct HeldInit {
+    path: EnvPath,
+    server: String,
+    key: NodeKey,
+    kit: Kit,
+}
+
+impl std::fmt::Debug for HeldInit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldInit")
+            .field("path", &self.path)
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HeldInit {
+    /// The project's path.
+    pub fn path(&self) -> &EnvPath {
+        &self.path
+    }
+
+    /// The pinned server.
+    pub fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// The recovery kit: the only way to recover the project. Store it
+    /// before finishing.
+    pub fn recovery_kit(&self) -> &Kit {
+        &self.kit
+    }
+}
+
+impl Owner {
+    /// Finish an init that was held ([`PendingInit::hold`]), once its kit is
+    /// stored: create the project's vault (proof of work, signed creation,
+    /// an empty children record), store its key, and record the project.
+    /// Saves the local state.
+    ///
+    /// The name is checked again, because time passed since the init began:
+    /// a project of that name configured meanwhile is not replaced.
+    pub fn finish_init(&mut self, held: HeldInit) -> Result<ProjectInfo, InitError> {
+        let HeldInit {
+            path,
+            server,
+            key,
+            kit: _,
+        } = held;
         let before = |error| InitError {
             error,
             vault_created: false,
@@ -1073,7 +1155,13 @@ impl PendingInit<'_> {
             error,
             vault_created: true,
         };
-        let api = owner.api(&server).map_err(before)?;
+        if self.state.projects.contains_key(&path.to_string()) {
+            return Err(before(Error::local(
+                code::PROJECT_EXISTS,
+                format!("a project named {path} is already configured here"),
+            )));
+        }
+        let api = self.api(&server).map_err(before)?;
         let created = Handle::create(&api, &key, &path.to_string()).map_err(before)?;
         if !created {
             return Err(before(Error::local(
@@ -1081,16 +1169,16 @@ impl PendingInit<'_> {
                 "the server already has a vault for this key; nothing was changed",
             )));
         }
-        owner.store_key(&path, &key).map_err(after)?;
+        self.store_key(&path, &key).map_err(after)?;
         let vault_id = key.owner().vault_id();
         let mut project = ProjectState::new(server.clone());
         project.held.push(path.to_string());
         project
             .tree
             .insert(path.to_string(), TreeNode::new(vault_id, false));
-        owner.state.projects.insert(path.to_string(), project);
-        owner.state.touched.insert(vault_id.to_hex(), now());
-        owner.save().map_err(after)?;
+        self.state.projects.insert(path.to_string(), project);
+        self.state.touched.insert(vault_id.to_hex(), now());
+        self.save().map_err(after)?;
         Ok(ProjectInfo {
             path,
             server,

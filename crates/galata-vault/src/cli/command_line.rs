@@ -169,6 +169,24 @@ pub enum Command {
     Audit,
     /// Show the environment's vault status.
     Status,
+    /// Ask a hosted UI for this host's token. A person approves the request
+    /// there; the token arrives encrypted to this host and is written to a
+    /// file only its owner can read. It needs no token and no owner key.
+    Enroll {
+        /// The hosted UI's enrolment address (its `enroll_origin`).
+        #[arg(long)]
+        at: String,
+        /// The application's name, as the approver will see it.
+        #[arg(long)]
+        name: String,
+        /// The token file to write, at mode 0600.
+        #[arg(long)]
+        out: PathBuf,
+        /// Replace the token already in the file: the old one is revoked
+        /// once the new one is written.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Open the vault in a browser, served by this process on loopback. Keys
     /// stay here; tokens, revocations and deletions are confirmed in this
     /// terminal.

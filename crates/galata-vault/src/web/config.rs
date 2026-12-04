@@ -20,6 +20,11 @@ use serde::Deserialize;
 
 /// The file whose exclusive lock marks the data directory as open.
 const LOCK: &str = "lock";
+/// The directory, inside the data directory, that holds one directory per
+/// login.
+pub const USERS: &str = "users";
+/// The file, inside a login's directory, that holds the login itself.
+const LOGIN: &str = "login";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,10 +53,24 @@ pub struct WebConfig {
     /// always do that, and a host need not.
     #[serde(default)]
     pub server_connect: Option<String>,
+    /// The address application hosts send enrolment requests to, as they
+    /// spell it: `https://<host>.<tailnet>.ts.net:<port>`, a port of its
+    /// own. Without it enrolment is off and no listener is opened.
+    #[serde(default)]
+    pub enroll_origin: Option<String>,
+    /// Where the enrolment listener listens. Loopback only, like `listen`,
+    /// and a different port: application hosts are allowed this one and
+    /// denied the UI's.
+    #[serde(default = "default_enroll_listen")]
+    pub enroll_listen: SocketAddr,
 }
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8751))
+}
+
+fn default_enroll_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8752))
 }
 
 /// Why the configuration was refused. Each names the setting.
@@ -75,6 +94,10 @@ pub enum ConfigError {
     Server(String),
     /// `server_connect` is not a loopback `http://` address.
     ServerConnect(String),
+    /// `enroll_listen` is not a loopback address, or is `listen`.
+    EnrollListen(SocketAddr, &'static str),
+    /// `enroll_origin` is not an `https://` origin, or is `origin`.
+    EnrollOrigin(String),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -115,6 +138,19 @@ impl std::fmt::Display for ConfigError {
                  \"http://127.0.0.1:8750\"; a server anywhere else is reached at `server`, \
                  over TLS"
             ),
+            ConfigError::EnrollListen(addr, why) => write!(
+                f,
+                "enroll_listen = \"{addr}\" {why}. The enrolment listener serves plain HTTP, \
+                 so only a TLS-terminating Tailscale proxy on this host may reach it, on a \
+                 port of its own; there is no setting that overrides this"
+            ),
+            ConfigError::EnrollOrigin(why) => write!(
+                f,
+                "enroll_origin {why}: set it to the address application hosts enrol at, on a \
+                 port of its own, for example enroll_origin = \
+                 \"https://vault.example-tailnet.ts.net:8444\"; leave it out to keep enrolment \
+                 off"
+            ),
         }
     }
 }
@@ -139,6 +175,9 @@ impl WebConfig {
         config.server = config.server.trim_end_matches('/').to_owned();
         config.server_connect = config
             .server_connect
+            .map(|s| s.trim_end_matches('/').to_owned());
+        config.enroll_origin = config
+            .enroll_origin
             .map(|s| s.trim_end_matches('/').to_owned());
         config.validate()?;
         Ok(config)
@@ -173,6 +212,29 @@ impl WebConfig {
                 out.push(ConfigError::ServerConnect(connect.clone()));
             }
         }
+        if let Some(origin) = &self.enroll_origin {
+            // Checked only when enrolment is on: an unused default is not a
+            // problem.
+            if !self.enroll_listen.ip().is_loopback() {
+                out.push(ConfigError::EnrollListen(
+                    self.enroll_listen,
+                    "is not a loopback address",
+                ));
+            } else if self.enroll_listen == self.listen && self.listen.port() != 0 {
+                // Port 0 is "any free port", twice over: two listeners.
+                out.push(ConfigError::EnrollListen(
+                    self.enroll_listen,
+                    "is the UI's own `listen` address",
+                ));
+            }
+            if let Err(why) = host_of(origin) {
+                out.push(ConfigError::EnrollOrigin(why));
+            } else if *origin == self.origin {
+                out.push(ConfigError::EnrollOrigin(
+                    "is the UI's own origin; application hosts are denied that port".into(),
+                ));
+            }
+        }
         out
     }
 
@@ -195,6 +257,11 @@ impl WebConfig {
     /// The `Host` header every request must carry: the origin's authority.
     pub fn host(&self) -> String {
         host_of(&self.origin).unwrap_or_default()
+    }
+
+    /// The `Host` header of an enrolment request, when enrolment is on.
+    pub fn enroll_host(&self) -> Option<String> {
+        self.enroll_origin.as_deref().and_then(|o| host_of(o).ok())
     }
 
     /// Whether `login` may use the UI. Exact, case-sensitive: a login that
@@ -266,6 +333,100 @@ impl DataDir {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// One login's directory: its sealed keys, its owner state, its throttle,
+/// its activity and its applications.
+///
+/// ```text
+/// data_dir/users/<sha256(login), hex>/      0700
+///     login                                 the exact login
+///     keys.age  state.toml  config.toml  throttle  activity.log  apps.toml
+/// ```
+///
+/// A login is an address, which may hold characters a path must not and may
+/// be longer than a file name can be, so the directory is named by its hash.
+/// The `login` file says whose it is, and is compared whenever the directory
+/// is opened: a directory copied under another login's name is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginDir {
+    path: PathBuf,
+}
+
+impl LoginDir {
+    /// The directory's name for `login`.
+    pub fn name(login: &str) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(login.as_bytes()))
+    }
+
+    /// Where `login`'s directory is, whether or not it exists.
+    pub fn path_for(data_dir: &Path, login: &str) -> PathBuf {
+        data_dir.join(USERS).join(LoginDir::name(login))
+    }
+
+    /// `login`'s directory, if it has one. An existing directory is checked:
+    /// its mode, and that it is this login's.
+    pub fn find(data_dir: &Path, login: &str) -> Result<Option<LoginDir>, String> {
+        let path = LoginDir::path_for(data_dir, login);
+        match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            Ok(_) => {}
+        }
+        prepare(&path)?;
+        let file = path.join(LOGIN);
+        let found = std::fs::read_to_string(&file)
+            .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+        if found.trim_end_matches('\n') != login {
+            // Never the other login: it is someone else's name.
+            return Err(format!(
+                "{} belongs to another login, so it is not opened",
+                path.display()
+            ));
+        }
+        Ok(Some(LoginDir { path }))
+    }
+
+    /// Create `login`'s directory, with mode 0700, and write whose it is. An
+    /// existing one is returned as [`LoginDir::find`] finds it.
+    pub fn create(data_dir: &Path, login: &str) -> Result<LoginDir, String> {
+        if login.is_empty() || login.contains('\n') {
+            return Err("that is not a login".to_owned());
+        }
+        if let Some(dir) = LoginDir::find(data_dir, login)? {
+            return Ok(dir);
+        }
+        prepare(data_dir)?;
+        prepare(&data_dir.join(USERS))?;
+        let path = LoginDir::path_for(data_dir, login);
+        prepare(&path)?;
+        let file = path.join(LOGIN);
+        crate::cli::fsutil::write_private(&file, format!("{login}\n").as_bytes())
+            .map_err(|e| format!("writing {}: {e:#}", file.display()))?;
+        Ok(LoginDir { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Whether `data_dir` is in the layout from before keyrings were per login:
+/// a sealed store at its top. Such a directory is carried over with
+/// `gv-web adopt` before anything is served from it.
+pub fn earlier_layout(data_dir: &Path) -> bool {
+    data_dir.join(super::sealed::FILE).exists()
+}
+
+/// What to tell the operator about a data directory in the earlier layout.
+pub fn earlier_layout_message(data_dir: &Path) -> String {
+    format!(
+        "{} holds one sealed key store for the whole host, from before each login had its own. \
+         Carry it over to the login it belongs to, once: gv-web adopt --login <login>. Nothing \
+         was changed",
+        data_dir.display()
+    )
 }
 
 /// Create the data directory with mode 0700, or refuse an existing one that
@@ -450,6 +611,104 @@ server = "https://vault.example.ts.net"
                 "{err}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enrolment_is_off_unless_configured_and_loopback_only() {
+        let base = "origin = \"https://vault.example.ts.net:8443\"\nallow = [\"a@example.com\"]\n\
+                    data_dir = \"/var/lib/gv-web\"\nserver = \"https://vault.example.ts.net\"\n";
+        // Off: no host to answer as, and the unused default is not checked.
+        let off = parse(base).unwrap();
+        assert_eq!(off.enroll_origin, None);
+        assert_eq!(off.enroll_host(), None);
+        let unused = parse(&format!("{base}enroll_listen = \"0.0.0.0:8752\"\n")).unwrap();
+        assert_eq!(unused.enroll_host(), None);
+
+        let on = format!("{base}enroll_origin = \"https://vault.example.ts.net:8444/\"\n");
+        let c = parse(&on).unwrap();
+        assert_eq!(
+            c.enroll_host().as_deref(),
+            Some("vault.example.ts.net:8444")
+        );
+        assert_eq!(c.enroll_listen, "127.0.0.1:8752".parse().unwrap());
+
+        // A routable listener is refused, and nothing overrides it.
+        for routable in ["0.0.0.0:8752", "100.64.0.1:8752", "[::]:8752"] {
+            let e = parse(&format!("{on}enroll_listen = \"{routable}\"\n")).unwrap_err();
+            let said = e.to_string();
+            assert!(
+                said.contains("enroll_listen") && said.contains("not a loopback"),
+                "{said}"
+            );
+            assert!(said.contains("no setting that overrides"), "{said}");
+        }
+        let e = parse(&format!("{on}enroll_listen = \"127.0.0.1:8751\"\n")).unwrap_err();
+        assert!(e.to_string().contains("UI's own"), "{e}");
+        for bad in [
+            "http://vault.example.ts.net:8444",
+            "https://vault.example.ts.net:8443",
+        ] {
+            let e = parse(&format!("{base}enroll_origin = \"{bad}\"\n")).unwrap_err();
+            assert!(e.to_string().contains("enroll_origin"), "{e}");
+        }
+    }
+
+    #[test]
+    fn each_login_has_a_directory_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("gv-web");
+        assert_eq!(LoginDir::find(&data, "a@example.com").unwrap(), None);
+
+        let a = LoginDir::create(&data, "a@example.com").unwrap();
+        let b = LoginDir::create(&data, "b@example.com").unwrap();
+        assert_ne!(a.path(), b.path());
+        assert_eq!(a.path().parent().unwrap(), data.join(USERS));
+        for dir in [&data, &data.join(USERS), &a.path().to_path_buf()] {
+            assert_eq!(
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{}",
+                dir.display()
+            );
+        }
+        // Found again, and created again, as the same directory.
+        assert_eq!(
+            LoginDir::find(&data, "a@example.com").unwrap(),
+            Some(a.clone())
+        );
+        assert_eq!(LoginDir::create(&data, "a@example.com").unwrap(), a);
+        // A name is a hash: nothing a login holds can leave `users/`.
+        let odd = LoginDir::create(&data, "../../etc/passwd").unwrap();
+        assert_eq!(odd.path().parent().unwrap(), data.join(USERS));
+        assert!(LoginDir::create(&data, "").is_err());
+        assert!(LoginDir::create(&data, "a\nb").is_err());
+
+        // A directory whose `login` file names someone else is not opened,
+        // and the refusal does not say who.
+        std::fs::write(a.path().join(LOGIN), "b@example.com\n").unwrap();
+        let err = LoginDir::find(&data, "a@example.com").unwrap_err();
+        assert!(
+            err.contains("another login") && !err.contains("b@example.com"),
+            "{err}"
+        );
+        std::fs::write(a.path().join(LOGIN), "a@example.com\n").unwrap();
+
+        // One its group can read is refused, naming the mode it wants.
+        std::fs::set_permissions(b.path(), std::fs::Permissions::from_mode(0o750)).unwrap();
+        let err = LoginDir::find(&data, "b@example.com").unwrap_err();
+        assert!(err.contains("0750") && err.contains("0700"), "{err}");
+    }
+
+    #[test]
+    fn the_earlier_layout_is_a_sealed_store_at_the_top() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!earlier_layout(tmp.path()));
+        std::fs::write(tmp.path().join("keys.age"), b"x").unwrap();
+        assert!(earlier_layout(tmp.path()));
+        let m = earlier_layout_message(tmp.path());
+        assert!(m.contains("gv-web adopt --login"), "{m}");
     }
 
     #[cfg(unix)]

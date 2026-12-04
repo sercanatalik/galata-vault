@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 
 /// The log's file, inside the data directory.
 pub const FILE: &str = "activity.log";
+/// The host's record of refused identities, at the top of the data
+/// directory: a refused identity has no login directory to be recorded in.
+pub const REFUSALS: &str = "refusals.log";
 /// How much of the file's end the page reads.
 const TAIL: u64 = 512 * 1024;
 
@@ -70,10 +73,16 @@ pub struct Activity {
 }
 
 impl Activity {
-    pub fn open(data_dir: &Path) -> Activity {
+    /// The activity log in `dir`: one login's directory.
+    pub fn open(dir: &Path) -> Activity {
         Activity {
-            path: data_dir.join(FILE),
+            path: dir.join(FILE),
         }
+    }
+
+    /// A log at `path`.
+    pub fn at(path: PathBuf) -> Activity {
+        Activity { path }
     }
 
     /// Append `record`. A log that cannot be written is reported, so the

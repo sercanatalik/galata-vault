@@ -130,6 +130,43 @@ gv token mint --scope read --only DATABASE_URL --ttl 365d --json --env acme/prod
 `only` is `null` for a token with no allow-list. Without `--json` the token
 alone is printed, as before.
 
+**Enrolling a host: `gv enroll`.** With a hosted UI
+([below](#a-hosted-ui-gv-web)) a host can ask for its own token, and a
+person approves it in a browser, so the token is never printed, pasted or
+copied between machines:
+
+```sh
+# On the application host. No token, no owner key, no GV_SERVER needed.
+gv enroll --at https://vault.example-tailnet.ts.net:8444 \
+          --name datawatch --out /etc/datawatch/vault.gvt
+# gv: asked … for a token for datawatch
+# gv:     code  KWKW-QH1M
+```
+
+Open the Apps page of the hosted UI, check that the request shows the same
+code, choose the environment, the scope, any names it is limited to and its
+lifetime, and approve with your passphrase. The host then prints the vault
+server's address and the expiry, and the file holds the token at mode 0600:
+
+```sh
+GV_SERVER=https://vault.example-tailnet.ts.net GV_TOKEN_FILE=/etc/datawatch/vault.gvt \
+    gv run -- ./datawatch
+```
+
+- The token travels encrypted to a key the host made for that one request.
+  Nobody else, the hosted UI's pages included, can read it.
+- An existing `--out` is refused unless you pass `--replace`, which asks for
+  a replacement of the token in the file. The file changes only once the new
+  token is written; the old token is then revoked, without rotating.
+- It exits non-zero, having written nothing, when the request is dismissed,
+  lapses unanswered after ten minutes, or the hosted UI restarts meanwhile.
+- A `http://` address is refused unless it is loopback.
+
+The Apps page lists what each host was granted and when its token expires
+(`ok`, `WARN` under 30 days, `EXPIRED`). Renewal is the same command with
+`--replace`: every token is approved by a person, because minting needs the
+owner's key.
+
 **Revocation is forward-only.** Revoking a token stops it at the server. A
 holder may already have unwrapped the keys its scope holds, and with a copied
 key can decrypt any ciphertext it already copied, or sign a write the server
@@ -264,11 +301,16 @@ separate binary, and it changes what the host is trusted with: read
 [docs/hosted-ui.md](hosted-ui.md) before running it.
 
 - **Two gates.** Only the Tailscale logins you list may open it, and then
-  only the passphrase unseals it.
-- **Keys are sealed at rest.** They sit in one file encrypted under the
-  passphrase, and are in memory only while a session has it unsealed. It
-  seals after 15 minutes idle, when you press `lock`, and whenever the
-  service stops.
+  only that login's passphrase unseals it. If you sign in to your tailnet
+  with Google, that login is your Google identity; `gv-web` runs no sign-in
+  of its own.
+- **A keyring per login.** Each login creates its own in the browser, under
+  its own passphrase, and reaches no other login's keys, applications or
+  activity.
+- **Keys are sealed at rest.** They sit in one file per login encrypted
+  under its passphrase, and are in memory only while that login has it
+  unsealed. It seals after 15 minutes idle, when you press `lock`, and
+  whenever the service stops.
 - **The passphrase decides.** Minting a token, revoking one, rotating a
   vault, deleting an environment and adding or removing a key each ask for
   it again, and show what will be done first.
@@ -280,7 +322,11 @@ separate binary, and it changes what the host is trusted with: read
   host holds is what a compromise of it costs.
 - **What it cannot protect:** while it is unsealed, root on the host can read
   the keys. The vault server still cannot decrypt.
-- **Key custody stays in the CLI**, as with `gv ui`.
+- **You can create a project there.** Its recovery kit is handed to your
+  browser once, before the project exists; store it, then confirm.
+- **Hosts enrol for their tokens** with `gv enroll` (above), approved on the
+  Apps page.
+- **Exporting a key or a kit, and rekey, stay in the CLI**, as with `gv ui`.
 
 Setting it up is in [deploy/README.md](../deploy/README.md#on-a-tailnet).
 

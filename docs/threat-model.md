@@ -145,26 +145,39 @@ last only while the process cannot read the user's keys.
 
 ### The hosted UI, `gv-web`
 
-`gv-web` is a client that holds owner keys on an always-on host, sealed
-under a passphrase and unsealed for one browser session at a time. Nothing
+`gv-web` is a client that holds owner keys on an always-on host: a keyring
+per Tailscale login, each sealed under that login's passphrase and unsealed
+for one browser session of that login at a time. Nothing
 above changes: `gv-server` is as blind with it as without it. These rows are
 about the host that runs `gv-web`. The browser-side rows, and the test
 behind each control, are in [hosted-ui.md](hosted-ui.md).
 
 | Who | | What | Enforced by |
 |---|---|---|---|
-| someone with a copy of the host's disk or backup, while sealed | cannot | recover an owner key without the passphrase | cryptography: keys are on disk only inside one age passphrase (scrypt) file |
-| the same | can | guess the passphrase offline, at scrypt's cost per guess, with no throttle | nothing but the passphrase's strength |
-| the same | can | read project, environment, secret and config names from the owner state and the activity log | nothing: they are in clear in the 0700 data directory |
-| root on the host, while unsealed | can | read every held key from memory, and so own every project the host holds a key for | nothing: holding the key is ownership. Limited by sealing when idle, and by holding delegation kits rather than project keys |
+| someone with a copy of the host's disk or backup, while sealed | cannot | recover an owner key without a passphrase | cryptography: a login's keys are on disk only inside that login's age passphrase (scrypt) file |
+| the same, knowing one login's passphrase | cannot | recover another login's keys | cryptography: each keyring is encrypted under its own passphrase |
+| the same | can | guess a passphrase offline, at scrypt's cost per guess, with no throttle | nothing but the passphrase's strength |
+| the same | can | read the logins, and project, environment, secret and config names from each login's owner state and activity log | nothing: they are in clear in the 0700 data directory |
+| root on the host, while a login is unsealed | can | read that login's held keys from memory, and so own every project that login holds a key for | nothing: holding the key is ownership. Limited by sealing when idle, and by holding delegation kits rather than project keys |
 | root on the host, while sealed | can | wait for the next unseal, replace the binary or the pages, or log the passphrase | nothing: the host is trusted with the passphrase |
 | a tailnet peer who is not on the allow-list | cannot | get a page, an asset or an error with content | `gv-web` policy: the `Tailscale-User-Login` header against a required allow-list, checked before routing |
-| a tailnet peer on the allow-list, without the passphrase | cannot | get any vault data or start a session | `gv-web` policy: unseal is the only way to a session; attempts are throttled across restarts |
+| a tailnet peer on the allow-list, without its passphrase | cannot | get any vault data or start a session over a keyring that holds a key | `gv-web` policy: unseal is the only way to a session over an existing keyring; attempts are throttled per login, across restarts |
+| a tailnet peer on the allow-list | cannot | read, list, unseal or change another login's keyring, with any passphrase | `gv-web` policy: the request's login selects the keyring before anything is read; a session cookie under another login is refused |
+| a tailnet peer on the allow-list, with no keyring | can | create its own, empty, under a passphrase it chooses | `gv-web` policy: only a request carrying that login reaches that keyring's creation, and an existing keyring is never replaced |
 | a process on the host, as another user | cannot | read the sealed file, the state or the log | the operating system: the data directory is 0700, checked at start |
-| a process on the host, as any user | can | forge the identity header by connecting to the loopback port, and so reach the unlock page | nothing: it then needs the passphrase |
+| a process on the host, as any user | can | forge the identity header by connecting to the loopback port, and so reach a login's unlock page | nothing: it then needs that login's passphrase |
+| the same | can | create an empty keyring for an allowed login that has none, which that login then cannot open | nothing: the operator deletes the directory, or creates the keyring first at a terminal |
 | a script in the page | can | read what the page shows, and the passphrase as it is typed, and then answer a step-up | nothing but the absence of such a script: a strict CSP and escaped templates. A passkey step-up would close this, and is not built |
-| a script in the page, without the passphrase | cannot | mint, revoke, rotate, delete an environment, or add or remove a key | `gv-web` policy: the operation is held server-side and performed only after the step-up |
-| anyone, through the UI | cannot | export a key or a kit, create a project, or rekey | `gv-web` has no such route |
+| a script in the page, while a project is being created | can | read that project's recovery kit as the browser downloads it, and so own that project | nothing but the absence of such a script. The kit is served once, for a project that does not exist yet; `gv init` keeps a root key away from a browser |
+| a script in the page, without the passphrase | cannot | mint, revoke, rotate, delete an environment, create a project, or add or remove a key | `gv-web` policy: the operation is held server-side and performed only after the step-up |
+| a device that can reach the enrolment port | can | ask for a token under any name, and so put a request on every unsealed session's Apps page | nothing: the port has no identity. A tailnet ACL says who reaches it; 16 requests wait at most, 4 per address, ten minutes each |
+| the same | cannot | obtain a token without a person approving that request behind a step-up | `gv-web` policy: minting needs an unsealed session and the passphrase |
+| the same | cannot | read a token approved for another host | cryptography: the grant is age-encrypted to the public key of the request that was approved |
+| the same | can | be granted a token, if a person approves its request without comparing the code its own host shows | nothing but the comparison: the code is 40 bits of the request key's hash, restated in the step-up; two waiting requests with one code cannot be approved |
+| the same | cannot | reach a page, a session or vault data through the enrolment port | `gv-web` policy: that listener serves three routes and an empty refusal |
+| a script in the page | cannot | read an enrolled token | `gv-web` policy and cryptography: the token is in no response to the UI, and is encrypted to the host before it is held |
+| anyone, through the UI | cannot | export a key or a kit of a project or environment that exists, or rekey | `gv-web` has no such route: the one kit it serves is a new project's, once, before the project is created |
+| root on the host, while a login creates a project | can | read the new project's key, and so own it from its first day | nothing: the host generated it. A project made with `gv init` elsewhere, with a delegation kit uploaded, bounds this to a subtree |
 
 ### A network attacker
 
@@ -253,6 +266,8 @@ no external witness. So:
 | The MCP server cannot read or write values. | `meta` and MCP rows |
 | "The server cannot decrypt" is about `gv-server`; `gv-web` can, while unsealed. | the hosted UI rows; ARCHITECTURE.md layer rule (`scripts/check-linkage.sh` keeps `web` out of `server`) |
 | `gv-web` keeps owner keys encrypted at rest and usable only while unsealed. | the hosted UI rows: stolen disk while sealed, root while unsealed |
+| `gv enroll` gets a token onto a host without it passing through a page, a clipboard or a person. | the hosted UI rows: a device that can reach the enrolment port; a script in the page cannot read an enrolled token |
+| `gv-web` hands a key to a browser once only: a new project's recovery kit, before the project exists. | the hosted UI rows: "anyone, through the UI", a script in the page while a project is being created |
 | Names are hidden too. | malicious server: cannot read a record name; residual metadata (indexes are visible) |
 | The audit chain is verified by the client against the last head it saw. | malicious server: cannot roll back past a pinned head; "Rollback and fork" for what remains |
 | Environments are a one-way key tree; a subtree's key gives nothing above it. | not an actor limit: the key schedule (`docs/spec/keys.md#4`); a delegation-kit holder is the owner of its subtree, and of nothing above it |

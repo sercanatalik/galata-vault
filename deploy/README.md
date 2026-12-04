@@ -206,16 +206,70 @@ server   = "https://vault.example-tailnet.ts.net"
 
 ```sh
 gv-web check --config /etc/galata-vault/web.toml
-gv-web init  --config /etc/galata-vault/web.toml       # at a terminal on the host
 gv-web --print-service systemd --config /etc/galata-vault/web.toml \
     | sudo tee /etc/systemd/system/gv-web.service
 sudo systemctl daemon-reload && sudo systemctl enable --now gv-web
 tailscale serve --bg --https=8443 http://127.0.0.1:8751
 ```
 
-**Step 2.** Open `https://vault.example-tailnet.ts.net:8443`, unseal, and
-add a delegation kit (`gv key export <path>` on your machine) on the keys
-page.
+**Step 2.** Open `https://vault.example-tailnet.ts.net:8443`. As a login on
+`allow` with no keyring yet, you are asked to create one: a passphrase,
+twice. Then add a delegation kit (`gv key export <path>` on your machine) on
+the keys page. Each login on `allow` has a keyring of its own, and reaches
+no other.
+
+To create a login's keyring before it first arrives, at a terminal on the
+host: `gv-web init --login you@example.com --config /etc/galata-vault/web.toml`.
+
+**Step 3: enrolment, if application hosts should fetch their own tokens.**
+Application hosts are usually tagged devices, and should not reach the UI.
+Enrolment therefore has a port of its own, which they are allowed:
+
+```toml
+# /etc/galata-vault/web.toml, added
+enroll_origin = "https://vault.example-tailnet.ts.net:8444"
+```
+
+```sh
+gv-web check --config /etc/galata-vault/web.toml       # enrolment   ok: …
+sudo systemctl restart gv-web
+tailscale serve --bg --https=8444 http://127.0.0.1:8752
+```
+
+In the tailnet policy, allow the application hosts the vault server's port
+and the enrolment port, and not the UI's. For example:
+
+```jsonc
+"acls": [
+  // People: the UI, and the vault server for `gv` on their own machines.
+  {"action": "accept", "src": ["autogroup:member"], "dst": ["tag:vault:443,8443"]},
+  // Application hosts: read with a token, and enrol for one. Not 8443.
+  {"action": "accept", "src": ["tag:app"],          "dst": ["tag:vault:443,8444"]},
+],
+```
+
+Then, on an application host:
+
+```sh
+gv enroll --at https://vault.example-tailnet.ts.net:8444 \
+          --name datawatch --out /etc/datawatch/vault.gvt
+```
+
+and approve it on the UI's Apps page after comparing the code. The enrolment
+port has no identity of its own: the ACL is what says who may ask, and the
+code is what says who you are answering
+([docs/hosted-ui.md](../docs/hosted-ui.md#enrolling-an-application)).
+
+**Upgrading from a release with one keyring for the host.** `gv-web` refuses
+to start and says so. Carry the keyring over to the login it belongs to,
+once, then start it: nothing is re-encrypted, and the same passphrase
+unseals it.
+
+```sh
+sudo systemctl stop gv-web
+sudo -u gv-web gv-web adopt --login you@example.com --config /etc/galata-vault/web.toml
+sudo systemctl start gv-web
+```
 
 What to get right:
 

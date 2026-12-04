@@ -3,9 +3,10 @@
 //! It is `gv ui` with the four things a hosted UI cannot have replaced.
 //! `gv ui` listens on loopback for the person at the keyboard; this listens
 //! on loopback for `tailscale serve`, and admits only allow-listed Tailscale
-//! identities. `gv ui` reads keys from the OS keychain; this keeps them in
-//! one file sealed under a passphrase ([`sealed`]) and holds them in memory
-//! only while a session has unsealed it. `gv ui` waits for `y` in its
+//! identities. `gv ui` reads keys from the OS keychain; this keeps each
+//! login's in one file sealed under that login's passphrase ([`sealed`]),
+//! in a directory of its own ([`config::LoginDir`]), and holds them in
+//! memory only while that login's session has unsealed it. `gv ui` waits for `y` in its
 //! terminal before a critical operation; this asks for the passphrase again
 //! (`stepup`). `gv ui` copies through the machine's clipboard and can save
 //! a token to a path; here both happen in the browser, because the host's
@@ -17,7 +18,9 @@
 
 mod activity;
 mod app;
+mod apps;
 pub mod config;
+mod enroll;
 mod front;
 mod pages;
 pub mod sealed;
@@ -38,7 +41,9 @@ use anyhow::{Context as _, bail};
 use zeroize::Zeroizing;
 
 use crate::browser::http::{self, Resp};
-use config::{DataDir, WebConfig};
+use config::{DataDir, LoginDir, WebConfig};
+pub use enroll::DeskLimits;
+use front::Door;
 pub use front::Limits;
 use sealed::{SealedStore, check_new_passphrase};
 
@@ -51,12 +56,17 @@ pub struct Timings {
     pub stepup_lapse: Duration,
     /// A minted token nobody collects is dropped after this.
     pub handover_lapse: Duration,
+    /// A new project's key and kit are dropped after this, if its kit was
+    /// not confirmed stored: time to put a file in a password manager.
+    pub kit_lapse: Duration,
     /// The page hides a revealed value after this.
     pub reveal: Duration,
     /// The wait after the first wrong passphrase; it doubles from there.
     pub throttle_unit: Duration,
     /// How long a client may take to send a request.
     pub limits: Limits,
+    /// How many enrolment requests may wait, and for how long.
+    pub desk: DeskLimits,
 }
 
 impl Default for Timings {
@@ -65,9 +75,11 @@ impl Default for Timings {
             idle: Duration::from_secs(15 * 60),
             stepup_lapse: Duration::from_secs(120),
             handover_lapse: Duration::from_secs(120),
+            kit_lapse: Duration::from_secs(600),
             reveal: Duration::from_secs(10),
             throttle_unit: Duration::from_secs(1),
             limits: Limits::default(),
+            desk: DeskLimits::default(),
         }
     }
 }
@@ -95,6 +107,8 @@ impl WebOptions {
 pub struct WebHandle {
     /// Where it listens: always loopback.
     pub addr: SocketAddr,
+    /// Where the enrolment listener listens, when enrolment is on.
+    pub enroll_addr: Option<SocketAddr>,
     stop: Arc<AtomicBool>,
     front_stop: tokio::sync::watch::Sender<bool>,
     owner: Option<JoinHandle<()>>,
@@ -158,7 +172,11 @@ pub fn start(opts: WebOptions) -> anyhow::Result<WebHandle> {
     } = opts;
     config.validate()?;
     let data = DataDir::open(&config.data_dir).map_err(anyhow::Error::msg)?;
-    let sealed = SealedStore::with_work_factor(data.path(), work_factor);
+    if config::earlier_layout(data.path()) {
+        // One store for the whole host: it has no login to belong to until
+        // the operator says which.
+        bail!("{}", config::earlier_layout_message(data.path()));
+    }
     let listener = std::net::TcpListener::bind(config.listen)
         .with_context(|| format!("binding {}", config.listen))?;
     listener.set_nonblocking(true)?;
@@ -168,6 +186,21 @@ pub fn start(opts: WebOptions) -> anyhow::Result<WebHandle> {
         // checked too, because it is the one that matters.
         bail!("{addr} is not a loopback address");
     }
+    // The enrolment listener: only when enrolment is configured.
+    let enroll = match config.enroll_host() {
+        Some(_) => {
+            let l = std::net::TcpListener::bind(config.enroll_listen)
+                .with_context(|| format!("binding {}", config.enroll_listen))?;
+            l.set_nonblocking(true)?;
+            let at = l.local_addr()?;
+            if !at.ip().is_loopback() {
+                bail!("{at} is not a loopback address");
+            }
+            Some((l, at))
+        }
+        None => None,
+    };
+    let enroll_addr = enroll.as_ref().map(|(_, at)| *at);
 
     let stop = Arc::new(AtomicBool::new(false));
     let (jobs_tx, jobs_rx) = mpsc::channel();
@@ -181,7 +214,7 @@ pub fn start(opts: WebOptions) -> anyhow::Result<WebHandle> {
             // The keys never leave this thread; the directory's lock is
             // held for as long as it runs.
             let _data = data;
-            app::App::new(config, sealed, timings, jobs_rx, flag).run();
+            app::App::new(config, work_factor, timings, jobs_rx, flag).run();
         })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -193,14 +226,26 @@ pub fn start(opts: WebOptions) -> anyhow::Result<WebHandle> {
         .name("gv-web-front".into())
         .spawn(move || {
             runtime.block_on(async move {
+                if let Some((l, _)) = enroll {
+                    let (jobs, stopped) = (jobs_tx.clone(), front_stopped.clone());
+                    match tokio::net::TcpListener::from_std(l) {
+                        Ok(l) => {
+                            tokio::spawn(front::serve(l, jobs, limits, stopped, Door::Enroll));
+                        }
+                        Err(e) => eprintln!("gv-web: the enrolment listener failed: {e}"),
+                    }
+                }
                 match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => front::serve(listener, jobs_tx, limits, front_stopped).await,
+                    Ok(listener) => {
+                        front::serve(listener, jobs_tx, limits, front_stopped, Door::Ui).await;
+                    }
                     Err(e) => eprintln!("gv-web: the listener failed: {e}"),
                 }
             });
         })?;
     Ok(WebHandle {
         addr,
+        enroll_addr,
         stop,
         front_stop,
         owner: Some(owner),
@@ -208,32 +253,47 @@ pub fn start(opts: WebOptions) -> anyhow::Result<WebHandle> {
     })
 }
 
-/// Create the sealed store and set its first passphrase: `gv-web init`.
+/// Create `login`'s keyring and set its first passphrase: `gv-web init
+/// --login <login>`.
 ///
-/// Only at a terminal on the host. The UI has no "create a passphrase"
-/// page, so there is no moment at which whoever opens it first claims the
-/// store. `prompt` reads one line without echo.
+/// At a terminal on the host. The login can also create its own keyring in
+/// the browser; this is for an operator who wants it to exist before the
+/// login first arrives. Neither replaces a keyring that exists. `prompt`
+/// reads one line without echo.
 pub fn init(
     config: &WebConfig,
+    login: &str,
     terminal: bool,
     work_factor: u8,
     prompt: &mut dyn FnMut(&str) -> std::io::Result<String>,
 ) -> anyhow::Result<PathBuf> {
     if !terminal {
         bail!(
-            "gv-web init needs a terminal: the first passphrase is typed on the host, and never \
-             piped in or sent over the network. Nothing was written"
+            "gv-web init needs a terminal: the passphrase is typed on the host, and never \
+             piped in. Nothing was written"
+        );
+    }
+    if !config.allows(login) {
+        bail!(
+            "{login} is not on `allow`, so it could never open a keyring here. Add it to \
+             `allow` first. Nothing was written"
         );
     }
     let data = DataDir::open(&config.data_dir).map_err(anyhow::Error::msg)?;
-    let sealed = SealedStore::with_work_factor(data.path(), work_factor);
-    if sealed.exists() {
-        bail!(
-            "{} already exists, and it is not overwritten: it may hold keys. To change its \
-             passphrase, unlock the UI and use the keys page. To start over, delete the file \
-             yourself; the keys are still in the kits they came from",
-            sealed.path().display()
-        );
+    if config::earlier_layout(data.path()) {
+        bail!("{}", config::earlier_layout_message(data.path()));
+    }
+    let found = LoginDir::find(data.path(), login).map_err(anyhow::Error::msg)?;
+    if let Some(dir) = &found {
+        let sealed = SealedStore::with_work_factor(dir.path(), work_factor);
+        if sealed.exists() {
+            bail!(
+                "{} already exists, and it is not overwritten: it may hold keys. To change its \
+                 passphrase, unlock the UI and use the keys page. To start over, delete the \
+                 file yourself; the keys are still in the kits they came from",
+                sealed.path().display()
+            );
+        }
     }
     let first = Zeroizing::new(prompt("passphrase: ").context("reading the passphrase")?);
     check_new_passphrase(&first).map_err(anyhow::Error::msg)?;
@@ -241,8 +301,62 @@ pub fn init(
     if *first != *again {
         bail!("the two passphrases differ; nothing was written");
     }
+    let dir = LoginDir::create(data.path(), login).map_err(anyhow::Error::msg)?;
+    let sealed = SealedStore::with_work_factor(dir.path(), work_factor);
     sealed.create(&first).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(sealed.path().to_owned())
+}
+
+/// The files of the earlier layout, where one keyring served the whole
+/// host. They move together or not at all.
+const EARLIER: [&str; 5] = [
+    sealed::FILE,
+    "state.toml",
+    "config.toml",
+    throttle::FILE,
+    activity::FILE,
+];
+
+/// Carry a data directory from before keyrings were per login over to
+/// `login`: `gv-web adopt --login <login>`.
+///
+/// The sealed store, the owner's state, the throttle and the activity log
+/// are renamed into the login's directory. Nothing is decrypted or
+/// re-encrypted, so the same passphrase unseals it afterwards. `Ok(None)`
+/// when there is nothing to carry over.
+pub fn adopt(config: &WebConfig, login: &str) -> anyhow::Result<Option<PathBuf>> {
+    if !config.allows(login) {
+        bail!(
+            "{login} is not on `allow`, so it could never open the keyring. Add it to `allow` \
+             first. Nothing was moved"
+        );
+    }
+    let data = DataDir::open(&config.data_dir).map_err(anyhow::Error::msg)?;
+    if !config::earlier_layout(data.path()) {
+        return Ok(None);
+    }
+    let existing = LoginDir::find(data.path(), login).map_err(anyhow::Error::msg)?;
+    if let Some(dir) = &existing
+        && let Some(name) = EARLIER.iter().find(|n| dir.path().join(n).exists())
+    {
+        bail!(
+            "{login} already has {}, which is not overwritten. Nothing was moved",
+            dir.path().join(name).display()
+        );
+    }
+    let dir = LoginDir::create(data.path(), login).map_err(anyhow::Error::msg)?;
+    // The sealed store goes last: until it has moved, the directory is
+    // still in the earlier layout, and a run that stopped half-way is
+    // finished by running this again.
+    for name in EARLIER.iter().rev() {
+        let (from, to) = (data.path().join(name), dir.path().join(name));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => bail!("moving {} to {}: {e}", from.display(), to.display()),
+        }
+    }
+    Ok(Some(dir.path().to_owned()))
 }
 
 /// What `gv-web check` found: one line per thing checked, and whether every
@@ -281,6 +395,16 @@ pub fn check(path: &Path, work_factor: u8) -> (Vec<String>, bool) {
             Some(connect) => format!("server      ok: {}, dialled at {connect}", config.server),
             None => format!("server      ok: {}", config.server),
         });
+        lines.push(match &config.enroll_origin {
+            Some(origin) => format!(
+                "enrolment   ok: {origin}, listening on {} (loopback)",
+                config.enroll_listen
+            ),
+            None => {
+                "enrolment   off: set enroll_origin to accept `gv enroll` from application hosts"
+                    .to_owned()
+            }
+        });
     } else {
         ok = false;
         for p in problems {
@@ -311,16 +435,28 @@ pub fn check(path: &Path, work_factor: u8) -> (Vec<String>, bool) {
             }
         }
     }
-    let sealed = SealedStore::new(&config.data_dir);
-    lines.push(if sealed.exists() {
-        format!(
-            "sealed      ok: {} exists; the service starts sealed",
-            sealed.path().display()
-        )
-    } else {
-        "sealed      not initialised: run `gv-web init` on this host before the first unlock"
-            .to_owned()
-    });
+    if config::earlier_layout(&config.data_dir) {
+        ok = false;
+        lines.push(format!(
+            "keyrings    FAILED: {}",
+            config::earlier_layout_message(&config.data_dir)
+        ));
+        return (lines, ok);
+    }
+    for login in &config.allow {
+        lines.push(match LoginDir::find(&config.data_dir, login) {
+            Ok(Some(dir)) if SealedStore::new(dir.path()).exists() => {
+                format!("keyring     ok: {login} has one; the service starts sealed")
+            }
+            Ok(_) => format!(
+                "keyring     none yet: {login} creates its own in the browser, or run `gv-web init --login {login}`"
+            ),
+            Err(e) => {
+                ok = false;
+                format!("keyring     FAILED: {login}: {e}")
+            }
+        });
+    }
     (lines, ok)
 }
 
@@ -379,27 +515,37 @@ pub fn service_definition(bin: &Path, config_path: &Path, config: &WebConfig) ->
 
 const USAGE: &str = "usage: gv-web [--config <path>]              serve (or set GV_WEB_CONFIG)\n       \
                      gv-web check [--config <path>]        validate the configuration and exit\n       \
-                     gv-web init [--config <path>]         create the sealed key store, at this terminal\n       \
+                     gv-web init --login <login> [--config <path>]\n       \
+                     \x20                                     create that login's keyring, at this terminal\n       \
+                     gv-web adopt --login <login> [--config <path>]\n       \
+                     \x20                                     carry a single-keyring data directory over to that login\n       \
                      gv-web --print-service systemd [--config <path>]\n\n\
                      gv-web serves plain HTTP on loopback only. Put `tailscale serve` in front of it;\n\
                      never Funnel. See docs/hosted-ui.md.";
 
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Serve,
     Check,
-    Init,
+    Init(String),
+    Adopt(String),
     PrintService,
 }
 
 fn parse_args(args: &[String]) -> Result<(Mode, PathBuf), String> {
     let mut mode = Mode::Serve;
     let mut path = None;
+    let mut login = None;
     let mut rest = args.iter().map(String::as_str);
     let mut first = true;
     while let Some(arg) = rest.next() {
         match arg {
             "check" if first => mode = Mode::Check,
-            "init" if first => mode = Mode::Init,
+            "init" if first => mode = Mode::Init(String::new()),
+            "adopt" if first => mode = Mode::Adopt(String::new()),
+            "--login" => {
+                login = Some(rest.next().ok_or(USAGE)?.to_owned());
+            }
             "--config" => {
                 path = Some(PathBuf::from(rest.next().ok_or(USAGE)?));
             }
@@ -411,6 +557,25 @@ fn parse_args(args: &[String]) -> Result<(Mode, PathBuf), String> {
         }
         first = false;
     }
+    // A keyring is always somebody's: the two commands that make or move
+    // one say whose, and nothing else takes a login.
+    let mode = match (mode, login) {
+        (Mode::Init(_), Some(l)) if !l.is_empty() => Mode::Init(l),
+        (Mode::Adopt(_), Some(l)) if !l.is_empty() => Mode::Adopt(l),
+        (Mode::Init(_), _) => {
+            return Err(
+                "gv-web init takes --login <login>: the login whose keyring it creates".into(),
+            );
+        }
+        (Mode::Adopt(_), _) => {
+            return Err(
+                "gv-web adopt takes --login <login>: the login the existing keyring belongs to"
+                    .into(),
+            );
+        }
+        (_, Some(_)) => return Err(USAGE.into()),
+        (mode, None) => mode,
+    };
     let path = path
         .or_else(|| std::env::var_os("GV_WEB_CONFIG").map(PathBuf::from))
         .ok_or(USAGE)?;
@@ -458,16 +623,34 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Mode::Init => {
+        Mode::Init(login) => {
             let config = WebConfig::load(&path)?;
             let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-            let at = init(&config, terminal, sealed::WORK_FACTOR, &mut |label| {
-                rpassword::prompt_password(label)
-            })?;
+            let at = init(
+                &config,
+                &login,
+                terminal,
+                sealed::WORK_FACTOR,
+                &mut |label| rpassword::prompt_password(label),
+            )?;
             println!(
-                "sealed key store created: {}\nit is empty. Start gv-web, unseal it in a browser, and add a kit on the keys page.\nThere is no reset: a lost passphrase loses this file, not the vaults, which are still reachable with their kits.",
+                "keyring created for {login}: {}\nit is empty. Start gv-web, unseal it in a browser as {login}, and add a kit on the keys page.\nThere is no reset: a lost passphrase loses this file, not the vaults, which are still reachable with their kits.",
                 at.display()
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        Mode::Adopt(login) => {
+            let config = WebConfig::load(&path)?;
+            match adopt(&config, &login)? {
+                Some(at) => println!(
+                    "carried over to {login}: {}\nnothing was re-encrypted: the same passphrase unseals it. Start gv-web.",
+                    at.display()
+                ),
+                None => println!(
+                    "nothing to carry over: {} holds no keyring from before each login had its own",
+                    config.data_dir.display()
+                ),
+            }
             Ok(ExitCode::SUCCESS)
         }
         Mode::PrintService => {
@@ -484,17 +667,11 @@ fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 eprintln!("gv-web: warning: could not disable core dumps: {e}");
             }
             let (origin, allowed) = (config.origin.clone(), config.allow.len());
-            let initialised = SealedStore::new(&config.data_dir).exists();
             let mut handle = start(WebOptions::new(config))?;
             // Never a header, a body or an address: only what was configured.
             eprintln!(
-                "gv-web listening on {} for {origin} · {allowed} login(s) allowed · sealed{}",
-                handle.addr,
-                if initialised {
-                    ""
-                } else {
-                    " · not initialised: run `gv-web init`"
-                }
+                "gv-web listening on {} for {origin} · {allowed} login(s) allowed · sealed",
+                handle.addr
             );
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -524,6 +701,11 @@ mod tests {
     use super::*;
 
     const FACTOR: u8 = 4;
+    const OWNER: &str = "owner@example.com";
+
+    fn ring(c: &WebConfig, login: &str) -> SealedStore {
+        SealedStore::with_work_factor(&LoginDir::path_for(&c.data_dir, login), FACTOR)
+    }
 
     fn config(dir: &Path) -> WebConfig {
         WebConfig::parse(
@@ -549,6 +731,7 @@ mod tests {
         let c = config(&dir);
         let err = init(
             &c,
+            OWNER,
             false,
             FACTOR,
             &mut answers(&["a long passphrase", "a long passphrase"]),
@@ -567,12 +750,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let c = config(&tmp.path().join("data"));
 
-        let err = init(&c, true, FACTOR, &mut answers(&["short", "short"]))
+        let err = init(&c, OWNER, true, FACTOR, &mut answers(&["short", "short"]))
             .unwrap_err()
             .to_string();
         assert!(err.contains("at least"), "{err}");
         let err = init(
             &c,
+            OWNER,
             true,
             FACTOR,
             &mut answers(&["a long passphrase", "a long passphrasf"]),
@@ -580,11 +764,16 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("differ"), "{err}");
-        let sealed = SealedStore::with_work_factor(&c.data_dir, FACTOR);
+        let sealed = ring(&c, OWNER);
         assert!(!sealed.exists());
+        assert!(
+            !c.data_dir.join(config::USERS).exists(),
+            "a refused init leaves no directory behind"
+        );
 
         let at = init(
             &c,
+            OWNER,
             true,
             FACTOR,
             &mut answers(&["a long passphrase", "a long passphrase"]),
@@ -602,6 +791,7 @@ mod tests {
         // A second init does not replace it, whatever passphrase it gives.
         let err = init(
             &c,
+            OWNER,
             true,
             FACTOR,
             &mut answers(&["another passphrase", "another passphrase"]),
@@ -613,6 +803,158 @@ mod tests {
             "{err}"
         );
         sealed.unseal("a long passphrase").unwrap();
+
+        // A login that could never open it gets none, and is told why.
+        let err = init(
+            &c,
+            "guest@example.com",
+            true,
+            FACTOR,
+            &mut answers(&["a long passphrase", "a long passphrase"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("not on `allow`"), "{err}");
+        assert!(!ring(&c, "guest@example.com").exists());
+    }
+
+    /// A data directory as the release before this one left it.
+    fn earlier(dir: &Path, passphrase: &str) {
+        config::prepare(dir).unwrap();
+        SealedStore::with_work_factor(dir, FACTOR)
+            .create(passphrase)
+            .unwrap();
+        std::fs::write(dir.join("state.toml"), "# state\n").unwrap();
+        std::fs::write(dir.join("config.toml"), "# config\n").unwrap();
+        std::fs::write(dir.join("throttle"), "0 0\n").unwrap();
+        std::fs::write(dir.join("activity.log"), "{}\n").unwrap();
+    }
+
+    #[test]
+    fn adopt_carries_the_earlier_layout_over_to_one_login_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let c = config(&dir);
+        earlier(&dir, "a long passphrase");
+        let before = std::fs::read(dir.join("keys.age")).unwrap();
+
+        // A login that is not allowed is refused, and nothing moves.
+        let err = adopt(&c, "guest@example.com").unwrap_err().to_string();
+        assert!(
+            err.contains("not on `allow`") && err.contains("Nothing was moved"),
+            "{err}"
+        );
+        assert!(dir.join("keys.age").exists());
+
+        let at = adopt(&c, OWNER).unwrap().unwrap();
+        assert_eq!(at, LoginDir::path_for(&dir, OWNER));
+        for name in EARLIER {
+            assert!(!dir.join(name).exists(), "{name} left behind");
+            assert!(at.join(name).exists(), "{name} not carried over");
+        }
+        // The same bytes: nothing was re-encrypted, so the same passphrase
+        // opens it.
+        assert_eq!(std::fs::read(at.join("keys.age")).unwrap(), before);
+        ring(&c, OWNER).unseal("a long passphrase").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(at.join("state.toml")).unwrap(),
+            "# state\n"
+        );
+
+        // A second run finds nothing to do and changes nothing.
+        assert_eq!(adopt(&c, OWNER).unwrap(), None);
+        assert_eq!(std::fs::read(at.join("keys.age")).unwrap(), before);
+    }
+
+    #[test]
+    fn adopt_does_not_overwrite_a_keyring_the_login_already_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let c = config(&dir);
+        init(
+            &c,
+            OWNER,
+            true,
+            FACTOR,
+            &mut answers(&["the newer passphrase", "the newer passphrase"]),
+        )
+        .unwrap();
+        earlier(&dir, "a long passphrase");
+        let err = adopt(&c, OWNER).unwrap_err().to_string();
+        assert!(
+            err.contains("not overwritten") && err.contains("Nothing was moved"),
+            "{err}"
+        );
+        assert!(dir.join("keys.age").exists());
+        ring(&c, OWNER).unseal("the newer passphrase").unwrap();
+    }
+
+    #[test]
+    fn the_earlier_layout_is_refused_until_it_is_carried_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let mut c = config(&dir);
+        c.listen = "127.0.0.1:0".parse().unwrap();
+        earlier(&dir, "a long passphrase");
+        let listing = |d: &Path| {
+            let mut names: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n != "lock")
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing(&dir);
+
+        let mut opts = WebOptions::new(c.clone());
+        opts.work_factor = FACTOR;
+        let err = match start(opts) {
+            Ok(_) => panic!("it served the earlier layout"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("gv-web adopt --login"), "{err}");
+        assert_eq!(listing(&dir), before, "nothing was changed");
+
+        // `init` does not start a second keyring beside it either.
+        let err = init(
+            &c,
+            OWNER,
+            true,
+            FACTOR,
+            &mut answers(&["a long passphrase", "a long passphrase"]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("gv-web adopt --login"), "{err}");
+
+        let path = tmp.path().join("web.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "origin = \"https://v.ts.net\"\nallow = [\"{OWNER}\"]\ndata_dir = \"{}\"\nserver = \"https://v.ts.net\"\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let (lines, ok) = check(&path, FACTOR);
+        let text = lines.join("\n");
+        assert!(
+            !ok && text.contains("keyrings    FAILED") && text.contains("gv-web adopt"),
+            "{text}"
+        );
+        assert_eq!(listing(&dir), before, "check changes nothing");
+
+        adopt(&c, OWNER).unwrap().unwrap();
+        let (lines, ok) = check(&path, FACTOR);
+        let text = lines.join("\n");
+        assert!(
+            ok && text.contains(&format!("keyring     ok: {OWNER}")),
+            "{text}"
+        );
+        let mut opts = WebOptions::new(c);
+        opts.work_factor = FACTOR;
+        start(opts).unwrap().stop();
     }
 
     #[test]
@@ -648,7 +990,14 @@ mod tests {
         let (lines, ok) = check(&path, FACTOR);
         let text = lines.join("\n");
         assert!(ok, "{text}");
-        assert!(text.contains("not initialised") && text.contains("does not exist yet"));
+        assert!(
+            text.contains("keyring     none yet: o@example.com"),
+            "{text}"
+        );
+        assert!(
+            text.contains("gv-web init --login o@example.com")
+                && text.contains("does not exist yet")
+        );
         assert!(text.contains("scrypt      ok") && text.contains("work factor 4"));
         assert!(!dir.exists(), "check creates nothing");
 
@@ -673,10 +1022,29 @@ mod tests {
             parse_args(&args(&["check", "--config", "w.toml"])),
             Ok((Mode::Check, _))
         ));
-        assert!(matches!(
-            parse_args(&args(&["init", "--config", "w.toml"])),
-            Ok((Mode::Init, _))
-        ));
+        assert_eq!(
+            parse_args(&args(&["init", "--login", "a@b.c", "--config", "w.toml"]))
+                .unwrap()
+                .0,
+            Mode::Init("a@b.c".into())
+        );
+        assert_eq!(
+            parse_args(&args(&["adopt", "--config", "w.toml", "--login", "a@b.c"]))
+                .unwrap()
+                .0,
+            Mode::Adopt("a@b.c".into())
+        );
+        // A keyring is somebody's: neither command runs without a login,
+        // and nothing else takes one.
+        for bad in [
+            &["init", "--config", "w.toml"][..],
+            &["adopt", "--config", "w.toml"],
+            &["init", "--login", "", "--config", "w.toml"],
+            &["check", "--login", "a@b.c", "--config", "w.toml"],
+            &["--login", "a@b.c", "--config", "w.toml"],
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
+        }
         assert!(matches!(
             parse_args(&args(&["--print-service", "systemd", "--config", "w.toml"])),
             Ok((Mode::PrintService, _))

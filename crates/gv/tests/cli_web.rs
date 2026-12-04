@@ -18,10 +18,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use galata_vault::backend::{SqliteStore, StoreConfig};
+use galata_vault::enroll::{self as wire, HostKey};
 use galata_vault::server::journal::FileJournal;
 use galata_vault::server::{AppState, ServerConfig, SystemClock, router};
-use galata_vault::web::config::WebConfig;
-use galata_vault::web::{Limits, Timings, WebHandle, WebOptions};
+use galata_vault::web::config::{LoginDir, WebConfig};
+use galata_vault::web::{DeskLimits, Limits, Timings, WebHandle, WebOptions};
 use gv_adversary::{Adversary, Matcher};
 use serde_json::{Value, json};
 
@@ -30,7 +31,17 @@ mod common;
 
 const HOST: &str = "vault.test-tailnet.ts.net:8443";
 const ORIGIN: &str = "https://vault.test-tailnet.ts.net:8443";
+/// Where application hosts enrol: a port of its own.
+const ENROL_HOST: &str = "vault.test-tailnet.ts.net:8444";
+const ENROL_ORIGIN: &str = "https://vault.test-tailnet.ts.net:8444";
+/// An application host's tailnet address.
+const APP_HOST: &str = "100.64.0.40";
 const OWNER: &str = "owner@example.com";
+/// A second login on the allow-list, with a keyring of its own once it
+/// makes one.
+const SECOND: &str = "second@example.com";
+const SECOND_DEVICE: &str = "100.64.0.21";
+const SECOND_PASSPHRASE: &str = "another quite long passphrase";
 const DEVICE: &str = "100.64.0.7";
 const PASSPHRASE: &str = "correct horse battery staple";
 /// scrypt's work factor here: 2^4, so a guess costs a millisecond.
@@ -162,9 +173,16 @@ fn quick() -> Timings {
         idle: Duration::from_secs(60),
         stepup_lapse: Duration::from_secs(30),
         handover_lapse: Duration::from_secs(30),
+        kit_lapse: Duration::from_secs(30),
         reveal: Duration::from_secs(10),
         throttle_unit: Duration::from_millis(30),
         limits: Limits::default(),
+        desk: DeskLimits {
+            lapse: Duration::from_secs(30),
+            collect: Duration::from_secs(30),
+            remember: Duration::from_secs(30),
+            ..DeskLimits::default()
+        },
     }
 }
 
@@ -175,15 +193,33 @@ struct Web {
     data: PathBuf,
     server: String,
     timings: Timings,
+    /// The enrolment listener, once started: kept across a restart, as a
+    /// configured port is.
+    enrol_port: Option<u16>,
+    /// Whether enrolment is configured at all.
+    enrol: bool,
+    /// The scrypt work factor of keyrings this service writes.
+    factor: u8,
     _dir: tempfile::TempDir,
 }
 
 impl Web {
     fn config(data: &Path, server: &str) -> WebConfig {
+        Web::config_with(data, server, Some(0))
+    }
+
+    /// With enrolment on `enrol`'s port, or off.
+    fn config_with(data: &Path, server: &str, enrol: Option<u16>) -> WebConfig {
+        let enrolment = match enrol {
+            Some(port) => format!(
+                "enroll_origin = \"{ENROL_ORIGIN}\"\nenroll_listen = \"127.0.0.1:{port}\"\n"
+            ),
+            None => String::new(),
+        };
         WebConfig::parse(
             &format!(
-                "listen = \"127.0.0.1:0\"\norigin = \"{ORIGIN}\"\nallow = [\"{OWNER}\"]\n\
-                 data_dir = \"{}\"\nserver = \"{server}\"\n",
+                "listen = \"127.0.0.1:0\"\norigin = \"{ORIGIN}\"\nallow = [\"{OWNER}\", \"{SECOND}\"]\n\
+                 data_dir = \"{}\"\nserver = \"{server}\"\n{enrolment}",
                 data.display()
             ),
             Path::new("web.toml"),
@@ -191,7 +227,30 @@ impl Web {
         .unwrap()
     }
 
-    /// A host that has not run `gv-web init`.
+    /// A host with the owner's keyring and no enrolment configured.
+    fn without_enrolment(server: &str, timings: Timings) -> Web {
+        let mut web = Web::bare(server, timings);
+        web.stop();
+        web.enrol = false;
+        web.init(PASSPHRASE);
+        web.start();
+        web
+    }
+
+    /// The enrolment listener, as a process on its host reaches it.
+    fn enrol_addr(&self) -> String {
+        format!("127.0.0.1:{}", self.enrol_port.unwrap())
+    }
+
+    /// An application host asking this service.
+    fn app_host(&self) -> AppHost {
+        AppHost {
+            base: format!("http://{}", self.enrol_addr()),
+            address: APP_HOST.to_owned(),
+        }
+    }
+
+    /// A host on which no login has a keyring yet.
     fn bare(server: &str, timings: Timings) -> Web {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -201,13 +260,16 @@ impl Web {
             data,
             server: server.to_owned(),
             timings,
+            enrol_port: None,
+            enrol: true,
+            factor: FACTOR,
             _dir: dir,
         };
         web.start();
         web
     }
 
-    /// A host after `gv-web init`.
+    /// A host on which the owner has a keyring.
     fn new(server: &str, timings: Timings) -> Web {
         let mut web = Web::bare(server, timings);
         web.stop();
@@ -219,6 +281,7 @@ impl Web {
     fn init(&self, passphrase: &'static str) {
         galata_vault::web::init(
             &Web::config(&self.data, &self.server),
+            OWNER,
             true,
             FACTOR,
             &mut |_| Ok(passphrase.to_owned()),
@@ -227,13 +290,19 @@ impl Web {
     }
 
     fn start(&mut self) {
+        let enrol = self.enrol.then(|| self.enrol_port.unwrap_or(0));
         let handle = galata_vault::web::start(WebOptions {
-            config: Web::config(&self.data, &self.server),
+            config: Web::config_with(&self.data, &self.server, enrol),
             timings: self.timings,
-            work_factor: FACTOR,
+            work_factor: self.factor,
         })
         .unwrap();
         assert!(handle.addr.ip().is_loopback());
+        assert_eq!(handle.enroll_addr.is_some(), self.enrol);
+        self.enrol_port = handle.enroll_addr.map(|a| {
+            assert!(a.ip().is_loopback());
+            a.port()
+        });
         self.base = format!("http://{}", handle.addr);
         self.handle = Some(handle);
     }
@@ -248,26 +317,62 @@ impl Web {
         self.base.trim_start_matches("http://").to_owned()
     }
 
-    fn activity(&self) -> String {
-        std::fs::read_to_string(self.data.join("activity.log")).unwrap_or_default()
+    /// `login`'s directory on the host.
+    fn ring(&self, login: &str) -> PathBuf {
+        LoginDir::path_for(&self.data, login)
     }
 
-    /// Activity records, oldest first.
+    /// The owner's activity log.
+    fn activity(&self) -> String {
+        self.activity_of(OWNER)
+    }
+
+    fn activity_of(&self, login: &str) -> String {
+        std::fs::read_to_string(self.ring(login).join("activity.log")).unwrap_or_default()
+    }
+
+    /// The owner's activity records, oldest first.
     fn records(&self) -> Vec<Value> {
-        self.activity()
+        self.records_of(OWNER)
+    }
+
+    fn records_of(&self, login: &str) -> Vec<Value> {
+        self.activity_of(login)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// The host's record of refused identities, oldest first.
+    fn refusals(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.data.join("refusals.log"))
+            .unwrap_or_default()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
 
     fn browser(&self) -> Browser {
+        self.browser_as(OWNER, DEVICE)
+    }
+
+    fn browser_as(&self, login: &str, device: &str) -> Browser {
         Browser {
             base: self.base.clone(),
-            login: Some(OWNER.to_owned()),
-            device: DEVICE.to_owned(),
+            login: Some(login.to_owned()),
+            device: device.to_owned(),
             cookie: None,
             seen: Vec::new(),
         }
+    }
+
+    /// The second login, with a keyring it created in its browser and an
+    /// unsealed session.
+    fn second(&self) -> Browser {
+        let mut b = self.browser_as(SECOND, SECOND_DEVICE);
+        let r = b.create(SECOND_PASSPHRASE, SECOND_PASSPHRASE);
+        assert_eq!(r.status, 200, "{}", r.body);
+        b
     }
 
     /// A browser with an unsealed session.
@@ -377,6 +482,18 @@ impl Browser {
         r
     }
 
+    /// Create this login's keyring, keeping the session cookie it starts.
+    fn create(&mut self, passphrase: &str, again: &str) -> Reply {
+        let r = self.post(
+            "/keyring/create",
+            json!({ "passphrase": passphrase, "again": again }),
+        );
+        if let Some(c) = r.header("set-cookie") {
+            self.cookie = Some(c.split(';').next().unwrap().to_owned());
+        }
+        r
+    }
+
     /// Ask for a critical operation; the step-up's id.
     fn ask(&mut self, path: &str, body: Value) -> u64 {
         let r = self.post(path, body);
@@ -404,6 +521,90 @@ impl Browser {
     }
 }
 
+/// An application host on the tailnet, as `tailscale serve` presents it on
+/// the enrolment port: the enrolment name, its address, and no identity.
+struct AppHost {
+    base: String,
+    address: String,
+}
+
+impl AppHost {
+    fn post(&self, route: &str, body: Value) -> Reply {
+        let mut r = agent()
+            .post(format!("{}{route}", self.base))
+            .header("Host", ENROL_HOST)
+            .header("X-Forwarded-For", &self.address)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_vec(&body).unwrap())
+            .unwrap();
+        let body = r.body_mut().read_to_string().unwrap_or_default();
+        Reply {
+            status: r.status().as_u16(),
+            headers: r.headers().clone(),
+            body,
+        }
+    }
+
+    /// Ask for a token for `name` with `key`; the claim to collect with.
+    fn request(&self, name: &str, key: &HostKey, replaces: Option<&str>) -> Value {
+        let r = self.post(
+            wire::REQUEST,
+            json!({ "v": wire::MARKER, "name": name, "public": key.public(), "replaces": replaces }),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        let a = r.json();
+        assert_eq!(a["v"], wire::MARKER);
+        json!({ "v": wire::MARKER, "id": a["id"], "collect_secret": a["collect_secret"] })
+    }
+
+    fn outcome(&self, claim: &Value) -> Value {
+        let r = self.post(wire::COLLECT, claim.clone());
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.json()
+    }
+
+    /// Collect an approved grant and open it with `key`.
+    fn collect(&self, claim: &Value, key: &HostKey) -> wire::Grant {
+        let a = self.outcome(claim);
+        assert_eq!(a["outcome"], "ready", "{a}");
+        key.open(a["sealed"].as_str().unwrap()).unwrap()
+    }
+
+    fn done(&self, claim: &Value) {
+        assert_eq!(self.post(wire::DONE, claim.clone()).status, 200);
+    }
+}
+
+/// The id of the one request waiting on the Apps page for `name`.
+fn waiting_request(b: &mut Browser, name: &str) -> String {
+    let page = b.get("/apps").body;
+    let row = page
+        .split("data-request=\"")
+        .skip(1)
+        .find(|part| part.contains(&format!(">{name}<")))
+        .unwrap_or_else(|| panic!("no request for {name} on the Apps page"));
+    row.split('"').next().unwrap().to_owned()
+}
+
+/// Approve `name`'s request as `grant` says, passing the step-up.
+fn approve(b: &mut Browser, name: &str, grant: Value) -> Value {
+    let mut body = grant;
+    body["request"] = json!(waiting_request(b, name));
+    b.critical("/api/enroll/approve", body)
+}
+
+/// `gv` with `token` in its environment, against `server`: a service.
+fn as_service(server: &str, token: &str, args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    common::gv(
+        home.path(),
+        home.path(),
+        args,
+        b"",
+        &[("GV_SERVER", server), ("GV_TOKEN", token)],
+    )
+}
+
 /// Let a throttle wait of the first few failures pass.
 fn wait_out(failures: u32) {
     std::thread::sleep(Duration::from_millis(30 * (1 << failures) + 40));
@@ -414,6 +615,20 @@ fn raw(addr: &str, request: &str) -> String {
     s.write_all(request.as_bytes()).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
+    out
+}
+
+/// Every file under `dir`, at any depth.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
     out
 }
 
@@ -463,16 +678,31 @@ fn only_allow_listed_tailscale_identities_are_served() {
     near.login = Some("Owner@example.com".to_owned());
     assert_eq!(near.get("/").status, 403);
 
+    // A refused identity has no keyring to be recorded in: it is in the
+    // host's own record, and in no login's activity.
     let refusals: Vec<Value> = web
-        .records()
+        .refusals()
         .into_iter()
         .filter(|r| r["action"] == "refused-identity")
         .collect();
     assert!(refusals.len() >= 6);
+    assert!(
+        web.records()
+            .iter()
+            .all(|r| r["action"] != "refused-identity")
+    );
     assert!(refusals.iter().any(|r| r["login"] == "guest@example.com"
         && r["device"] == "100.64.0.99"
         && r["result"] == "refused"));
     assert!(refusals.iter().any(|r| r["login"] == "-"));
+
+    // Every unsealed session can read that record, under its own filter;
+    // a login's own activity does not list it.
+    let mut b = web.unsealed();
+    let page = b.get("/activity/refusals").body;
+    assert!(page.contains("guest@example.com") && page.contains("100.64.0.99"));
+    assert!(page.contains("refused-identity"));
+    assert!(!b.get("/activity").body.contains("guest@example.com"));
 }
 
 #[test]
@@ -691,16 +921,19 @@ fn unsealing_starts_one_secure_session() {
     let (_gv, recovery) = project(&server.url);
     let mut web = Web::bare(&server.url, quick());
 
-    // Before `gv-web init`: no passphrase form, and nothing to unseal.
+    // Before the login has a keyring: the creation page, and nothing to
+    // unseal.
     let mut b = web.browser();
     let r = b.get("/");
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("gv-web init") && r.body.contains("not initialised"));
-    assert!(!r.body.contains("<form") && !r.body.contains("type=\"password\""));
+    assert!(r.body.contains("data-create-form") && !r.body.contains("data-unlock-form"));
     let r = b.unlock(PASSPHRASE);
-    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(r.status, 401, "{}", r.body);
     assert!(b.cookie.is_none());
-    assert_eq!(b.get("/projects").status, 401);
+    let r = b.get("/projects");
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("data-create-form"));
+    assert_eq!(b.post("/api/reveal", json!({})).status, 401);
 
     web.stop();
     web.init(PASSPHRASE);
@@ -747,8 +980,8 @@ fn unsealing_starts_one_secure_session() {
         assert!(page.contains("data-lock"), "{path}");
     }
 
-    // A second browser unseals: the first session ends, and what it was
-    // waiting for is cancelled.
+    // A second browser unseals as the same login: the first session ends,
+    // and what it was waiting for is cancelled.
     let pending = b.ask("/api/rotate", json!({ "env": "acme/dev" }));
     let mut second = web.browser();
     second.device = "100.64.0.8".to_owned();
@@ -779,6 +1012,245 @@ fn unsealing_starts_one_secure_session() {
 }
 
 #[test]
+fn an_allowed_login_creates_its_own_keyring() {
+    let server = Server::start();
+    let web = Web::bare(&server.url, quick());
+    let mut b = web.browser_as(SECOND, SECOND_DEVICE);
+    assert!(b.get("/").body.contains("data-create-form"));
+
+    // Two passphrases that differ, and one too short: nothing is written.
+    let r = b.create(SECOND_PASSPHRASE, "another quite long passphrasf");
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.json()["message"].as_str().unwrap().contains("differ"));
+    let r = b.create("short", "short");
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.json()["message"].as_str().unwrap().contains("at least"));
+    assert!(b.cookie.is_none());
+    assert!(
+        !web.ring(SECOND).exists(),
+        "a refused creation leaves nothing"
+    );
+
+    // The same passphrase twice: an empty keyring, and a session at once.
+    let r = b.create(SECOND_PASSPHRASE, SECOND_PASSPHRASE);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let cookie = r.header("set-cookie").unwrap();
+    assert!(cookie.starts_with("__Host-gvweb=") && cookie.contains("; HttpOnly"));
+    assert!(web.ring(SECOND).join("keys.age").exists());
+    assert_eq!(
+        std::fs::metadata(web.ring(SECOND))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let keys = b.get("/keys");
+    assert_eq!(keys.status, 200);
+    assert!(keys.body.contains("no keys yet") && keys.body.contains(SECOND));
+
+    // The creation is recorded for that login, with no passphrase in it.
+    let log = web.activity_of(SECOND);
+    assert!(
+        web.records_of(SECOND)
+            .iter()
+            .any(|r| r["action"] == "keyring-create"
+                && r["result"] == "ok"
+                && r["login"] == SECOND)
+    );
+    assert!(!log.contains(SECOND_PASSPHRASE) && !log.contains("passphrasf"));
+
+    // A keyring that exists is not replaced, by its own login or anyone:
+    // the passphrase that made it still opens it, and the new one does not.
+    let before = std::fs::read(web.ring(SECOND).join("keys.age")).unwrap();
+    let r = b.create(
+        "a third quite long passphrase",
+        "a third quite long passphrase",
+    );
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(
+        std::fs::read(web.ring(SECOND).join("keys.age")).unwrap(),
+        before
+    );
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    assert_eq!(b.unlock("a third quite long passphrase").status, 403);
+    wait_out(1);
+    assert_eq!(b.unlock(SECOND_PASSPHRASE).status, 200);
+
+    // A login that is not on the allow-list gets the empty refusal here
+    // too, and no directory.
+    let mut guest = web.browser_as("guest@example.com", "100.64.0.99");
+    let r = guest.create(SECOND_PASSPHRASE, SECOND_PASSPHRASE);
+    assert_eq!(r.status, 403);
+    assert!(r.body.is_empty() && r.header("set-cookie").is_none());
+    assert!(!web.ring("guest@example.com").exists());
+
+    // The other allowed login still has none: it is offered its own.
+    let mut owner = web.browser();
+    assert!(owner.get("/").body.contains("data-create-form"));
+}
+
+#[test]
+fn two_logins_hold_separate_sessions() {
+    let server = Server::start();
+    let (_gv, recovery) = project(&server.url);
+    let web = Web::new(&server.url, quick());
+
+    let mut owner = web.unsealed();
+    owner.add_kit(&recovery);
+    let pending = owner.ask("/api/rotate", json!({ "env": "acme/dev" }));
+
+    // A second login unseals: the first session goes on, with what it was
+    // waiting for intact.
+    let mut second = web.second();
+    assert_eq!(owner.get("/projects").status, 200);
+    let r = owner.confirm(pending, PASSPHRASE);
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Each sees only what its own keys reach.
+    let mine = owner.get("/projects").body;
+    assert!(mine.contains("acme/dev") && mine.contains(OWNER) && !mine.contains(SECOND));
+    let theirs = second.get("/projects").body;
+    assert!(!theirs.contains("acme") && theirs.contains(SECOND) && !theirs.contains(OWNER));
+    let r = second.get("/e/acme/dev/secrets");
+    assert_eq!(r.status, 400, "the second login holds no key for it");
+    assert!(!r.body.contains("DATABASE_URL"));
+    assert!(second.get("/keys").body.contains("no keys yet"));
+
+    // Locking one leaves the other open.
+    assert_eq!(second.post("/api/lock", json!({})).status, 200);
+    assert_eq!(second.get("/projects").status, 401);
+    assert_eq!(owner.get("/projects").status, 200);
+    let seals = |login: &str| {
+        web.records_of(login)
+            .iter()
+            .filter(|r| r["action"] == "seal")
+            .count()
+    };
+    assert_eq!((seals(OWNER), seals(SECOND)), (0, 1));
+}
+
+#[test]
+fn a_login_reaches_only_its_own_keyring() {
+    let server = Server::start();
+    let (gv, recovery) = project(&server.url);
+    gv.set("acme/dev", "DATABASE_URL", "postgres://dev.internal/app");
+    let web = Web::new(&server.url, quick());
+    let mut owner = web.unsealed();
+    owner.add_kit(&recovery);
+    let r = owner.post(
+        "/api/reveal",
+        json!({ "env": "acme/dev", "name": "DATABASE_URL" }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let mut second = web.second();
+    assert_eq!(second.post("/api/lock", json!({})).status, 200);
+
+    // The owner's cookie under the second login's identity is that login's
+    // own sealed page, and nothing of the owner's.
+    let mut stolen = web.browser_as(SECOND, SECOND_DEVICE);
+    stolen.cookie = owner.cookie.clone();
+    let r = stolen.get("/projects");
+    assert_eq!(r.status, 401);
+    assert!(r.body.contains("data-unlock-form") && !r.body.contains("acme"));
+    assert_eq!(
+        stolen
+            .post(
+                "/api/reveal",
+                json!({ "env": "acme/dev", "name": "DATABASE_URL" })
+            )
+            .status,
+        401
+    );
+    assert_eq!(stolen.get("/api/ping").status, 401);
+
+    // The owner's passphrase, entered as the second login, is a wrong
+    // passphrase for the second login's keyring: the owner's is not opened,
+    // and the owner's throttle is not touched.
+    let r = stolen.unlock(PASSPHRASE);
+    assert_eq!(r.status, 403, "{}", r.body);
+    assert!(r.header("set-cookie").is_none(), "no session was started");
+    assert!(
+        web.records_of(SECOND)
+            .iter()
+            .any(|r| r["action"] == "unseal" && r["result"] == "refused")
+    );
+    assert!(
+        web.records_of(OWNER)
+            .iter()
+            .all(|r| !(r["action"] == "unseal" && r["result"] == "refused"))
+    );
+
+    // The second login, unsealed, sees no record of what the owner did,
+    // and the owner none of the second's.
+    wait_out(1);
+    let mut second = web.browser_as(SECOND, SECOND_DEVICE);
+    assert_eq!(second.unlock(SECOND_PASSPHRASE).status, 200);
+    for path in [
+        "/activity",
+        "/activity/reveals",
+        "/activity/changes",
+        "/activity/step-ups",
+    ] {
+        let page = second.get(path).body;
+        assert!(
+            !page.contains("DATABASE_URL") && !page.contains("acme"),
+            "{path}"
+        );
+        assert!(!page.contains(OWNER) && !page.contains(DEVICE), "{path}");
+    }
+    let page = owner.get("/activity").body;
+    assert!(page.contains("DATABASE_URL") && !page.contains(SECOND));
+    assert!(!web.activity_of(SECOND).contains("acme"));
+    assert!(!web.activity_of(OWNER).contains(SECOND));
+}
+
+#[test]
+fn one_logins_wrong_passphrases_do_not_delay_another() {
+    let server = Server::start();
+    let mut timings = quick();
+    timings.throttle_unit = Duration::from_secs(5);
+    let web = Web::new(&server.url, timings);
+    let mut second = web.second();
+    assert_eq!(second.post("/api/lock", json!({})).status, 200);
+
+    // The owner is made to wait.
+    let mut owner = web.browser();
+    assert_eq!(owner.unlock("wrong number one").status, 403);
+    let r = owner.unlock(PASSPHRASE);
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert!(
+        owner
+            .get("/")
+            .body
+            .contains("the next attempt is evaluated in")
+    );
+
+    // The second login is not: its page shows no wait, and its right
+    // passphrase unseals at once.
+    assert!(
+        !second
+            .get("/")
+            .body
+            .contains("the next attempt is evaluated in")
+    );
+    assert_eq!(second.unlock(SECOND_PASSPHRASE).status, 200);
+    // And the owner is still waiting.
+    assert_eq!(owner.unlock(PASSPHRASE).status, 429);
+
+    // Each count is its own file, in its own directory.
+    let count = |login: &str| {
+        std::fs::read_to_string(web.ring(login).join("throttle"))
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!((count(OWNER).as_str(), count(SECOND).as_str()), ("1", "0"));
+}
+
+#[test]
 fn the_store_seals_on_lock_when_idle_and_on_restart() {
     let server = Server::start();
     let (_gv, recovery) = project(&server.url);
@@ -798,6 +1270,9 @@ fn the_store_seals_on_lock_when_idle_and_on_restart() {
     assert!(!r.body.contains("acme"));
 
     // Idle: liveness pings keep answering, and do not put the seal off.
+    // A second login that keeps working through it is not sealed with it:
+    // each session has its own clock.
+    let mut second = web.second();
     let mut b = web.unsealed();
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut answered = 0;
@@ -807,8 +1282,14 @@ fn the_store_seals_on_lock_when_idle_and_on_restart() {
             401 => break,
             other => panic!("ping answered {other}"),
         }
+        assert_eq!(second.get("/keys").status, 200);
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert_eq!(
+        second.get("/keys").status,
+        200,
+        "one login's idle seal left the other's session open"
+    );
     assert!(answered >= 3, "the session lived while it was young");
     assert_eq!(
         b.get("/api/ping").status,
@@ -847,6 +1328,16 @@ fn the_store_seals_on_lock_when_idle_and_on_restart() {
     for why in ["locked from the page", "idle", "the service stopped"] {
         assert!(reasons.iter().any(|r| r == why), "{reasons:?} lacks {why}");
     }
+    // The second login was sealed once, by its own idleness after it
+    // stopped working: not by the owner's lock, nor by the owner's idle
+    // seal, which it worked straight through.
+    let theirs: Vec<String> = web
+        .records_of(SECOND)
+        .iter()
+        .filter(|r| r["action"] == "seal")
+        .map(|r| r["result"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(theirs, ["idle"]);
 }
 
 #[test]
@@ -1639,20 +2130,19 @@ fn keys_are_added_from_a_kit_removed_and_never_shown() {
     assert!(b.get("/projects").body.contains("acme/prod"));
 
     // On disk the keys are sealed: no key, no kit, no path in the clear.
-    let sealed = std::fs::read(web.data.join("keys.age")).unwrap();
+    let sealed = std::fs::read(web.ring(OWNER).join("keys.age")).unwrap();
     let text = String::from_utf8_lossy(&sealed);
     assert!(text.starts_with("age-encryption.org/v1"));
     assert!(!text.contains("gvk1_") && !text.contains("node:acme"));
-    for entry in std::fs::read_dir(&web.data).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_file() {
-            let bytes = std::fs::read(&path).unwrap();
-            assert!(
-                !String::from_utf8_lossy(&bytes).contains("gvk1_"),
-                "{} holds a key in the clear",
-                path.display()
-            );
-        }
+    let files = files_under(&web.data);
+    assert!(files.iter().any(|p| p.ends_with("keys.age")));
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains("gvk1_"),
+            "{} holds a key in the clear",
+            path.display()
+        );
     }
 
     // Remove the project key: what only it reached leaves the UI, and the
@@ -1726,6 +2216,318 @@ fn keys_are_added_from_a_kit_removed_and_never_shown() {
     }
 }
 
+// --------------------------------------------------------- project creation
+
+/// Pass the step-up that generates `name`'s key and kit; the creation's id.
+fn begin_project(b: &mut Browser, name: &str) -> u64 {
+    let done = b.critical("/api/project/create", json!({ "name": name }));
+    done["kit"].as_u64().unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Mode 0600, as `gv` requires of a file that holds keys.
+fn private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Every vault id the server holds, by asking its database.
+fn vaults_on(server: &Server) -> usize {
+    let db = rusqlite::Connection::open(server._dir.path().join("vault.db")).unwrap();
+    db.query_row("SELECT COUNT(*) FROM vaults", [], |r| r.get::<_, i64>(0))
+        .unwrap() as usize
+}
+
+#[test]
+fn a_project_is_created_only_after_its_kit_is_taken() {
+    let server = Server::start();
+    let web = Web::new(&server.url, quick());
+    let mut b = web.unsealed();
+    assert_eq!(vaults_on(&server), 0);
+
+    // A name that is not one is refused before any step-up.
+    for bad in ["", "Has Space", "a/b", "UPPER"] {
+        let r = b.post("/api/project/create", json!({ "name": bad }));
+        assert_eq!(r.status, 400, "{bad:?}: {}", r.body);
+    }
+    assert!(
+        web.records().iter().all(|r| r["action"] != "step-up"),
+        "a refused name opened no step-up"
+    );
+
+    // Asked, and not confirmed: no key, no kit, nothing to hand over.
+    let id = b.ask("/api/project/create", json!({ "name": "nova" }));
+    let r = b.post("/api/project/kit", json!({ "id": id }));
+    assert_eq!(r.status, 410, "{}", r.body);
+    assert!(!b.get("/projects").body.contains("data-pending-project"));
+    let r = b.confirm(id, "correct horse battery stapl");
+    assert_eq!(r.status, 403);
+    assert!(!b.get("/projects").body.contains("data-pending-project"));
+    assert_eq!(
+        b.post("/api/stepup/cancel", json!({ "id": id })).status,
+        200
+    );
+    wait_out(1);
+
+    // The step-up restates the project and the server, and passing it
+    // generates the key: the page says the project does not exist yet.
+    let r = b.post("/api/project/create", json!({ "name": "nova" }));
+    assert_eq!(r.status, 202, "{}", r.body);
+    let lines = r.json()["lines"].to_string();
+    assert!(
+        lines.contains("nova") && lines.contains(&server.url),
+        "{lines}"
+    );
+    assert!(lines.contains("nothing is created"), "{lines}");
+    let step = r.json()["stepup"].as_u64().unwrap();
+    let done = b.confirm(step, PASSPHRASE);
+    assert_eq!(done.status, 200, "{}", done.body);
+    let creation = done.json()["kit"].as_u64().unwrap();
+    assert!(
+        !done.body.contains("gvk1_"),
+        "the step-up's answer holds no key"
+    );
+    let page = b.get("/projects").body;
+    assert!(page.contains("data-pending-project") && page.contains("does not exist yet"));
+    assert!(page.contains(&format!("data-kit-download=\"{creation}\"")));
+    assert!(
+        !page.contains("gvk1_"),
+        "the kit is never rendered into a page"
+    );
+    assert_eq!(vaults_on(&server), 0, "the server was asked for nothing");
+    assert!(!b.get("/keys").body.contains("nova"));
+
+    // A second creation while one waits is refused.
+    let r = b.post("/api/project/create", json!({ "name": "other" }));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.json()["message"].as_str().unwrap().contains("nova"));
+
+    // Confirming before the kit was downloaded is refused: no step-up
+    // opens, and nothing is created.
+    let r = b.post("/api/project/stored", json!({ "id": creation }));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(
+        r.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("download it first")
+    );
+    assert_eq!(vaults_on(&server), 0);
+
+    // The kit, once: a file for the browser to save, never cached.
+    let r = b.post("/api/project/kit", json!({ "id": creation }));
+    assert_eq!(r.status, 200);
+    let kit = r.body.clone();
+    assert!(kit.contains("gvk1_"));
+    assert_eq!(
+        r.header("content-disposition").as_deref(),
+        Some("attachment; filename=\"nova-recovery.gvkit\"")
+    );
+    assert_eq!(r.header("cache-control").as_deref(), Some("no-store"));
+    let again = b.post("/api/project/kit", json!({ "id": creation }));
+    assert_eq!(again.status, 410, "{}", again.body);
+    assert!(!again.body.contains("gvk1_"));
+    assert_eq!(
+        vaults_on(&server),
+        0,
+        "handing the kit over creates nothing"
+    );
+    let page = b.get("/projects").body;
+    assert!(page.contains("data-kit-stored") && page.contains("/api/project/stored"));
+
+    // Confirming is a step-up of its own, because it is what writes the
+    // keyring. A wrong passphrase creates nothing and keeps the creation.
+    let step = b.ask("/api/project/stored", json!({ "id": creation }));
+    assert_eq!(b.confirm(step, "correct horse battery stapl").status, 403);
+    assert_eq!(vaults_on(&server), 0);
+    wait_out(1);
+    let done = b.confirm(step, PASSPHRASE);
+    assert_eq!(done.status, 200, "{}", done.body);
+    assert!(
+        done.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("created the project nova")
+    );
+    assert_eq!(vaults_on(&server), 1);
+
+    // It is in the keyring, sealed, and listed; and it works.
+    let page = b.get("/projects").body;
+    assert!(page.contains("nova") && !page.contains("data-pending-project"));
+    assert!(b.get("/keys").body.contains("nova"));
+    let r = b.post("/api/env/add", json!({ "path": "nova/dev" }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = b.post(
+        "/api/set",
+        json!({ "env": "nova/dev", "name": "API_KEY", "value": "made in the browser" }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    let mut b = web.unsealed();
+    assert!(
+        b.get("/projects").body.contains("nova/dev"),
+        "the key was sealed"
+    );
+
+    // The downloaded kit is the project's: `gv recover` on another machine
+    // reaches what the browser wrote.
+    let laptop = Gv::new(&server.url);
+    let file = laptop.work.path().join("nova-recovery.gvkit");
+    std::fs::write(&file, &kit).unwrap();
+    // A browser saves it readable by others; `gv` wants it private first.
+    private(&file);
+    laptop.ok(&["recover", file.to_str().unwrap()], b"");
+    assert_eq!(laptop.get("nova/dev", "API_KEY"), "made in the browser");
+
+    // What was recorded: the step-ups, the hand-over and the creation, by
+    // name, with no key and no kit.
+    let records = web.records();
+    for (action, result) in [("project-kit", "handed over"), ("project-create", "ok")] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r["action"] == action && r["result"] == result),
+            "{action} {result}"
+        );
+    }
+    assert!(records.iter().any(|r| r["action"] == "step-up"
+        && r["target"] == "create the project nova"
+        && r["result"] == "passed"));
+    let log = web.activity();
+    assert!(!log.contains("gvk1_") && !log.contains(PASSPHRASE));
+    for path in files_under(&web.data) {
+        if path.ends_with("keys.age") {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(!text.contains("gvk1_"), "{} holds a key", path.display());
+    }
+    // The only response that ever held a key was the one download.
+    let with_key: Vec<&str> = b
+        .seen
+        .iter()
+        .filter(|(_, body)| body.contains("gvk1_"))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    assert!(with_key.is_empty(), "{with_key:?}");
+}
+
+#[test]
+fn an_abandoned_creation_leaves_no_trace() {
+    let server = Server::start();
+    let mut timings = quick();
+    timings.kit_lapse = Duration::from_secs(2);
+    let web = Web::new(&server.url, timings);
+    let abandoned = |web: &Web, why: &str| {
+        web.records().iter().any(|r| {
+            r["action"] == "project-create" && r["result"].as_str().unwrap().starts_with(why)
+        })
+    };
+    let opens_nothing = |kit: &str| {
+        let laptop = Gv::new(&server.url);
+        let file = laptop.work.path().join("k.gvkit");
+        std::fs::write(&file, kit).unwrap();
+        private(&file);
+        let out = laptop.run(&["recover", file.to_str().unwrap()], b"");
+        assert!(
+            !out.status.success(),
+            "a kit for nothing recovered something"
+        );
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !said.contains("has mode"),
+            "refused for the wrong reason: {said}"
+        );
+    };
+
+    // Cancelled after the download: nothing was created, and the kit that
+    // was downloaded opens nothing.
+    let mut b = web.unsealed();
+    let id = begin_project(&mut b, "one");
+    let kit = b.post("/api/project/kit", json!({ "id": id })).body;
+    assert_eq!(
+        b.post("/api/project/cancel", json!({ "id": id })).status,
+        200
+    );
+    assert!(abandoned(&web, "cancelled"));
+    assert_eq!(
+        b.post("/api/project/stored", json!({ "id": id })).status,
+        400
+    );
+    assert!(!b.get("/projects").body.contains("data-pending-project"));
+    assert_eq!(vaults_on(&server), 0);
+    opens_nothing(&kit);
+
+    // Left unconfirmed: it lapses, and a step-up that was waiting to create
+    // it has nothing left to create.
+    let id = begin_project(&mut b, "two");
+    let kit = b.post("/api/project/kit", json!({ "id": id })).body;
+    let step = b.ask("/api/project/stored", json!({ "id": id }));
+    std::thread::sleep(Duration::from_millis(2600));
+    assert!(abandoned(&web, "lapsed"));
+    assert_eq!(b.confirm(step, PASSPHRASE).status, 410);
+    assert_eq!(vaults_on(&server), 0);
+    opens_nothing(&kit);
+
+    // Sealed without confirming: the same, and the next session finds no
+    // creation and no key.
+    let id = begin_project(&mut b, "three");
+    let kit = b.post("/api/project/kit", json!({ "id": id })).body;
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    assert!(abandoned(&web, "abandoned: sealed"));
+    let mut b = web.unsealed();
+    assert_eq!(
+        b.post("/api/project/stored", json!({ "id": id })).status,
+        400
+    );
+    let page = b.get("/projects").body;
+    assert!(!page.contains("data-pending-project") && !page.contains("three"));
+    assert!(b.get("/keys").body.contains("no keys yet"));
+    assert_eq!(vaults_on(&server), 0);
+    opens_nothing(&kit);
+}
+
+#[test]
+fn a_creation_that_fails_after_the_vault_exists_says_what_the_kit_is_worth() {
+    let server = Server::start();
+    let web = Web::new(&server.url, quick());
+    let mut b = web.unsealed();
+    let id = begin_project(&mut b, "nova");
+    let kit = b.post("/api/project/kit", json!({ "id": id })).body;
+
+    // The keyring cannot be rewritten: where its temporary file goes there
+    // is a directory. Unlock and step-up only read it, so both still work.
+    std::fs::create_dir(web.ring(OWNER).join("keys.age.tmp")).unwrap();
+    let step = b.ask("/api/project/stored", json!({ "id": id }));
+    let r = b.confirm(step, PASSPHRASE);
+    assert_eq!(r.status, 400, "{}", r.body);
+    let message = r.json()["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains("the vault of nova exists")
+            && message.contains("only copy of its key")
+            && message.contains("add that kit on the keys page"),
+        "{message}"
+    );
+    assert_eq!(vaults_on(&server), 1, "the vault was created");
+
+    // Memory agrees with the disk: the session holds no key the file lacks.
+    assert!(!b.get("/projects").body.contains("nova"));
+    assert!(b.get("/keys").body.contains("no keys yet"));
+    assert!(
+        web.records()
+            .iter()
+            .any(|r| r["action"] == "project-create" && r["result"] == "failed")
+    );
+
+    // And the remedy it names works: the kit, added on the keys page.
+    std::fs::remove_dir(web.ring(OWNER).join("keys.age.tmp")).unwrap();
+    b.add_kit(&kit);
+    assert!(b.get("/projects").body.contains("nova"));
+}
+
 #[test]
 fn no_page_offers_a_change_of_key_custody() {
     let server = Server::start();
@@ -1779,6 +2581,7 @@ fn no_page_offers_a_change_of_key_custody() {
             "/api/key/remove",
             "/api/mint",
             "/api/passphrase",
+            "/api/project/create",
             "/api/revoke",
             "/api/rotate",
             "/api/set",
@@ -1786,17 +2589,39 @@ fn no_page_offers_a_change_of_key_custody() {
         "the pages offer exactly these, plus the kit upload"
     );
     assert!(pages.contains("data-kit-form"));
+    // Creating a project is offered; exporting what exists and re-rooting
+    // are not. With no creation under way, no page has a control that
+    // downloads anything, and no page names a kit of a project that exists.
     for control in [
         "rekey\"",
         "/api/kit",
         "/api/export",
         "/api/init",
-        "/api/project",
+        "/api/project/kit",
+        "/api/project/stored",
+        "data-kit-download",
         "download=\"",
     ] {
         assert!(!pages.contains(control), "a page offers {control}");
     }
     assert!(!pages.contains("gvk1_"));
+
+    // The one kit this UI hands over is for a project that does not exist:
+    // asking for one with no creation under way, or for a project already
+    // in the keyring, gets nothing.
+    for id in [0u64, 1, 1_700_000_000_000] {
+        let r = b.post("/api/project/kit", json!({ "id": id, "path": "acme" }));
+        assert_eq!(r.status, 410, "{}", r.body);
+        assert!(!r.body.contains("gvk1_"));
+    }
+    let r = b.post("/api/project/create", json!({ "name": "acme" }));
+    assert_eq!(r.status, 400, "a project the keyring holds: {}", r.body);
+    assert!(
+        r.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("already holds")
+    );
 
     // And nothing answers at the paths such an action would have.
     for path in [
@@ -1804,7 +2629,8 @@ fn no_page_offers_a_change_of_key_custody() {
         "/api/key/export",
         "/api/export",
         "/api/init",
-        "/api/project/create",
+        "/api/project/export",
+        "/api/project/rekey",
         "/api/rekey",
         "/api/env/rekey",
     ] {
@@ -1844,7 +2670,7 @@ fn a_server_on_the_same_host_is_dialled_over_loopback_under_its_own_name() {
         )
         .unwrap()
     };
-    galata_vault::web::init(&config(None), true, FACTOR, &mut |_| {
+    galata_vault::web::init(&config(None), OWNER, true, FACTOR, &mut |_| {
         Ok(PASSPHRASE.to_owned())
     })
     .unwrap();
@@ -1962,4 +2788,1019 @@ fn from_init_to_an_application_reading_with_a_minted_token() {
     );
     // The laptop sees what the host wrote.
     assert_eq!(gv.get("acme/dev", "DATABASE_URL"), "postgres://app@db/prod");
+}
+
+// --------------------------------------------------------------- enrolment
+
+/// A hosted UI whose owner holds `acme`, with `API_KEY` and `DB_URL` in
+/// `acme/prod`, and an unsealed browser.
+fn enrolment(server: &Server, timings: Timings) -> (Gv, Web, Browser) {
+    let (gv, recovery) = project(&server.url);
+    gv.set("acme/prod", "API_KEY", "k-1");
+    gv.set("acme/prod", "DB_URL", "postgres://prod");
+    gv.set("acme/prod", "OTHER", "not for this app");
+    let web = Web::new(&server.url, timings);
+    let mut b = web.unsealed();
+    b.add_kit(&recovery);
+    (gv, web, b)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// How many tokens `env` has registered, from its tokens page.
+fn tokens_in(b: &mut Browser, env: &str) -> usize {
+    b.get(&format!("/e/{env}/tokens"))
+        .body
+        .matches("data-confirm-api=\"/api/revoke\"")
+        .count()
+}
+
+fn reads(server: &Server, token: &str, name: &str) -> Option<String> {
+    let out = as_service(&server.url, token, &["get", name]);
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn the_enrolment_listener_serves_nothing_but_enrolment() {
+    let server = Server::start();
+    let web = Web::new(&server.url, quick());
+    let host = web.app_host();
+    let addr = web.enrol_addr();
+    assert_ne!(addr, web.addr(), "a listener of its own");
+
+    // No page, no asset, no session, no vault data: an empty refusal,
+    // whatever identity the request claims.
+    for (method, path) in [
+        ("GET", "/"),
+        ("GET", "/projects"),
+        ("GET", "/apps"),
+        ("GET", "/assets/app.css"),
+        ("GET", "/favicon.ico"),
+        ("GET", "/request"),
+        ("POST", "/unlock"),
+        ("POST", "/api/ping"),
+        ("POST", "/keyring/create"),
+        ("POST", "/v1/vaults"),
+    ] {
+        let body = "{\"passphrase\":\"correct horse battery staple\",\"again\":\"correct horse battery staple\"}";
+        let answer = raw(
+            &addr,
+            &format!(
+                "{method} {path} HTTP/1.1\r\nHost: {ENROL_HOST}\r\nTailscale-User-Login: {OWNER}\r\nOrigin: {ORIGIN}\r\nX-GV-UI: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(
+            answer.starts_with("HTTP/1.1 404"),
+            "{method} {path}: {answer}"
+        );
+        assert!(
+            answer.ends_with("\r\n\r\n"),
+            "{method} {path} has a body: {answer}"
+        );
+        assert!(!answer.contains("set-cookie"), "{method} {path}");
+    }
+    // Another name that resolves here is refused before anything is read.
+    let answer = raw(
+        &addr,
+        "POST /request HTTP/1.1\r\nHost: attacker.example\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    );
+    assert!(answer.starts_with("HTTP/1.1 421"), "{answer}");
+    // A body over 4 KiB is not read.
+    let big = "x".repeat(5 * 1024);
+    let answer = raw(
+        &addr,
+        &format!(
+            "POST /request HTTP/1.1\r\nHost: {ENROL_HOST}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+            big.len()
+        ),
+    );
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    // What is not a request of this version is refused, by name.
+    let key = HostKey::generate();
+    let r = host.post(
+        wire::REQUEST,
+        json!({ "v": "gv-enroll v2", "name": "app", "public": key.public() }),
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.json()["message"].as_str().unwrap().contains(wire::MARKER));
+
+    // A request is taken with no identity at all, and recorded on the host.
+    let claim = host.request("datawatch", &key, None);
+    assert_eq!(host.outcome(&claim)["outcome"], "waiting");
+    let arrivals: Vec<Value> = web
+        .refusals()
+        .into_iter()
+        .filter(|r| r["action"] == "enrol-request")
+        .collect();
+    assert_eq!(arrivals.len(), 2, "{arrivals:?}");
+    assert_eq!(arrivals[1]["target"], "datawatch");
+    assert_eq!(arrivals[1]["device"], APP_HOST);
+    assert_eq!(arrivals[1]["result"], "waiting");
+    assert!(
+        arrivals[0]["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("refused")
+    );
+
+    // The UI's port serves no enrolment, and a sealed UI shows no request.
+    let mut b = web.browser();
+    let r = b.post(
+        wire::REQUEST,
+        json!({ "v": wire::MARKER, "name": "x", "public": key.public() }),
+    );
+    assert_eq!(r.status, 401, "{}", r.body);
+    let r = b.get("/apps");
+    assert_eq!(r.status, 401);
+    assert!(!r.body.contains("datawatch") && !r.body.contains(&key.code()));
+
+    // Over the limit from one address: refused, and the waiting one stays.
+    for i in 0..3 {
+        host.request(&format!("more{i}"), &HostKey::generate(), None);
+    }
+    let r = host.post(
+        wire::REQUEST,
+        json!({ "v": wire::MARKER, "name": "fifth", "public": HostKey::generate().public() }),
+    );
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(host.outcome(&claim)["outcome"], "waiting");
+
+    // With no enrolment configured there is no listener, and the page says
+    // enrolment is off.
+    let off = Web::without_enrolment(&server.url, quick());
+    assert!(off.enrol_port.is_none());
+    let mut b = off.unsealed();
+    let page = b.get("/apps");
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("data-enrol-off") && page.body.contains("enrolment is off"));
+}
+
+#[test]
+fn an_enrolment_is_approved_as_restated() {
+    let server = Server::start();
+    let (_gv, web, mut b) = enrolment(&server, quick());
+    let host = web.app_host();
+    let before = tokens_in(&mut b, "acme/prod");
+
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, None);
+    // The page lists who is asking, with the code the host shows.
+    let page = b.get("/apps").body;
+    assert!(page.contains("datawatch") && page.contains(APP_HOST));
+    assert!(page.contains(&key.code()), "the page shows the host's code");
+    assert!(!page.contains("conflict"));
+
+    // The step-up restates the whole grant.
+    let request = waiting_request(&mut b, "datawatch");
+    let grant = json!({
+        "request": request, "env": "acme/prod", "scope": "read",
+        "only": "API_KEY, DB_URL", "ttl": "30d",
+    });
+    let r = b.post("/api/enroll/approve", grant.clone());
+    assert_eq!(r.status, 202, "{}", r.body);
+    let lines = r.json()["lines"].to_string();
+    for part in [
+        "datawatch",
+        APP_HOST,
+        &key.code(),
+        "acme/prod",
+        "read",
+        "API_KEY, DB_URL",
+        "30d",
+    ] {
+        assert!(lines.contains(part), "{part} is not restated: {lines}");
+    }
+    let step = r.json()["stepup"].as_u64().unwrap();
+
+    // Not passed: nothing is minted, and the request still waits.
+    assert_eq!(b.confirm(step, "correct horse battery stapl").status, 403);
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before);
+    assert_eq!(host.outcome(&claim)["outcome"], "waiting");
+    wait_out(1);
+
+    // Passed, with a confirmation that carries another grant: what is
+    // minted is what was restated.
+    let r = b.post(
+        "/api/stepup/confirm",
+        json!({
+            "id": step, "passphrase": PASSPHRASE,
+            "env": "acme/dev", "scope": "admin", "only": "", "ttl": "365d", "request": "other",
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        !r.body.contains("gvt1_"),
+        "the approval's answer holds no token"
+    );
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before + 1);
+    assert_eq!(tokens_in(&mut b, "acme/dev"), 0);
+
+    let got = host.collect(&claim, &key);
+    assert_eq!(got.server, server.url);
+    let left = got.expires_at - now();
+    assert!((29 * 86_400..=30 * 86_400).contains(&left), "{left}");
+    assert_eq!(
+        reads(&server, &got.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    assert_eq!(
+        reads(&server, &got.token, "DB_URL").as_deref(),
+        Some("postgres://prod")
+    );
+    assert_eq!(
+        reads(&server, &got.token, "OTHER"),
+        None,
+        "limited to the two names"
+    );
+    host.done(&claim);
+
+    // Two requests showing one code: both marked, neither approvable.
+    let same = HostKey::generate();
+    host.request("worker", &same, None);
+    host.request("imposter", &same, None);
+    let page = b.get("/apps").body;
+    assert_eq!(page.matches("two requests show this code").count(), 2);
+    for name in ["worker", "imposter"] {
+        let request = waiting_request(&mut b, name);
+        let r = b.post(
+            "/api/enroll/approve",
+            json!({ "request": request, "env": "acme/prod", "scope": "read" }),
+        );
+        assert_eq!(r.status, 400, "{}", r.body);
+        assert!(r.json()["message"].as_str().unwrap().contains(&same.code()));
+    }
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before + 1);
+
+    // A request that is not waiting, and an environment the keyring does
+    // not know, are refused before any step-up.
+    for body in [
+        json!({ "request": "0000000000000000", "env": "acme/prod", "scope": "read" }),
+        json!({ "request": request, "env": "acme/prod", "scope": "read" }),
+    ] {
+        assert_eq!(b.post("/api/enroll/approve", body).status, 400);
+    }
+}
+
+#[test]
+fn an_enrolled_token_reaches_only_its_host() {
+    let server = Server::start();
+    let mut timings = quick();
+    timings.desk.collect = Duration::from_secs(2);
+    let (_gv, web, mut b) = enrolment(&server, timings);
+    let host = web.app_host();
+    let before = tokens_in(&mut b, "acme/prod");
+
+    // Approved, and collected by the host that asked: once.
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, None);
+    approve(
+        &mut b,
+        "datawatch",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+
+    // Someone who did not make the request is told nothing, and the grant
+    // still waits for its host.
+    let mut thief = claim.clone();
+    thief["collect_secret"] = json!("0".repeat(64));
+    assert_eq!(host.outcome(&thief)["outcome"], "gone");
+    assert!(host.outcome(&thief)["sealed"].is_null());
+
+    let a = host.outcome(&claim);
+    assert_eq!(a["outcome"], "ready");
+    let sealed = a["sealed"].as_str().unwrap().to_owned();
+    assert!(!sealed.contains("gvt1_"), "it travels encrypted");
+    // Another host's key does not open it.
+    assert!(HostKey::generate().open(&sealed).is_err());
+    let got = key.open(&sealed).unwrap();
+    assert_eq!(
+        reads(&server, &got.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    // A second collection gets nothing.
+    let again = host.outcome(&claim);
+    assert_eq!(again["outcome"], "gone");
+    assert!(again["sealed"].is_null());
+    host.done(&claim);
+
+    // It is listed as an application, with its grant and no token.
+    let page = b.get("/apps").body;
+    assert!(page.contains("datawatch") && page.contains("acme/prod"));
+    assert!(page.contains("data-enrolled=\""));
+
+    // Approved and never collected: revoked after the collection time, and
+    // no application is listed for it.
+    let other = HostKey::generate();
+    let claim = host.request("phantom-app", &other, None);
+    approve(
+        &mut b,
+        "phantom-app",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before + 2);
+    std::thread::sleep(Duration::from_millis(2600));
+    assert_eq!(
+        tokens_in(&mut b, "acme/prod"),
+        before + 1,
+        "the uncollected token is revoked"
+    );
+    assert_eq!(host.outcome(&claim)["outcome"], "lapsed");
+    assert!(!b.get("/apps").body.contains("phantom-app"));
+    assert!(
+        web.records()
+            .iter()
+            .any(|r| r["action"] == "enrol-uncollected"
+                && r["result"].as_str().unwrap().starts_with("revoked"))
+    );
+
+    // Approved, then the session locks before the host collects: revoked
+    // at the lock, because nobody could revoke it afterwards.
+    let third = HostKey::generate();
+    let claim = host.request("late", &third, None);
+    approve(
+        &mut b,
+        "late",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    assert_eq!(host.outcome(&claim)["outcome"], "lapsed");
+    let mut b = web.unsealed();
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before + 1);
+
+    // The token is in no page, no activity record and no file of the host.
+    for (path, body) in &b.seen {
+        assert!(!body.contains(&got.token), "{path} holds the token");
+        assert!(!body.contains("gvt1_"), "{path} holds a token");
+    }
+    for path in files_under(&web.data) {
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(!text.contains("gvt1_"), "{} holds a token", path.display());
+    }
+    // What was recorded: the approval, the collection, by name.
+    let records = web.records();
+    for action in ["enrol-approve", "enrol-collect", "enrol-done"] {
+        assert!(records.iter().any(|r| r["action"] == action), "{action}");
+    }
+    assert!(records.iter().any(|r| {
+        r["action"] == "step-up"
+            && r["target"]
+                .as_str()
+                .unwrap()
+                .starts_with("enrol datawatch (")
+            && r["result"] == "passed"
+    }));
+}
+
+#[test]
+fn a_host_that_hung_up_before_its_answer_still_gets_its_token() {
+    let server = Server::start();
+    let (_gv, mut web, _b) = enrolment(&server, quick());
+    // Keyrings written from here on cost about a second of the one thread
+    // that answers everything: a stand-in for a passphrase check on a
+    // small host.
+    web.stop();
+    web.factor = 14;
+    web.start();
+    let mut b = web.unsealed();
+    let host = web.app_host();
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, None);
+    approve(
+        &mut b,
+        "datawatch",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+
+    // The thread is busy creating another login's keyring...
+    let mut second = web.browser_as(SECOND, SECOND_DEVICE);
+    let busy = std::thread::spawn(move || {
+        let r = second.create(SECOND_PASSPHRASE, SECOND_PASSPHRASE);
+        assert_eq!(r.status, 200, "{}", r.body);
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    // ...while the host asks to collect, gives up waiting, and hangs up.
+    let body = claim.to_string();
+    let began = Instant::now();
+    {
+        let mut s = TcpStream::connect(web.enrol_addr()).unwrap();
+        write!(
+            s,
+            "POST /collect HTTP/1.1\r\nHost: {ENROL_HOST}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    busy.join().unwrap();
+    assert!(
+        began.elapsed() > Duration::from_millis(300),
+        "the thread was not busy for long enough to prove anything: {:?}",
+        began.elapsed()
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    // The grant was not spent on a connection that was gone: the host asks
+    // again and gets it, once, and it is recorded as collected once.
+    let got = host.collect(&claim, &key);
+    assert_eq!(
+        reads(&server, &got.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    assert_eq!(host.outcome(&claim)["outcome"], "gone");
+    let collected = web
+        .records()
+        .iter()
+        .filter(|r| r["action"] == "enrol-collect")
+        .count();
+    assert_eq!(collected, 1);
+}
+
+#[test]
+fn re_enrolment_replaces_a_token() {
+    let server = Server::start();
+    let (gv, web, mut b) = enrolment(&server, quick());
+    let host = web.app_host();
+
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, None);
+    approve(
+        &mut b,
+        "datawatch",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+    let first = host.collect(&claim, &key);
+    host.done(&claim);
+    let old_id = galata_vault::keys::TokenKeys::parse(&first.token)
+        .unwrap()
+        .id()
+        .to_hex();
+    let generation = gv.generation("acme/prod");
+
+    // The host asks again, saying which token it holds. The owner approves
+    // it as a replacement, and the step-up says what happens to the old one.
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, Some(&old_id));
+    let request = waiting_request(&mut b, "datawatch");
+    let body = json!({ "request": request, "env": "acme/prod", "scope": "read", "replace": "on" });
+    let r = b.post("/api/enroll/approve", body);
+    assert_eq!(r.status, 202, "{}", r.body);
+    let lines = r.json()["lines"].to_string();
+    assert!(
+        lines.contains("revoked without rotating") && lines.contains(&old_id[..8]),
+        "{lines}"
+    );
+    let step = r.json()["stepup"].as_u64().unwrap();
+    assert_eq!(b.confirm(step, PASSPHRASE).status, 200);
+
+    // Collected and not yet reported: both tokens work, and the page says
+    // the old one is still valid.
+    let second = host.collect(&claim, &key);
+    assert_eq!(
+        reads(&server, &first.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    assert_eq!(
+        reads(&server, &second.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    let page = b.get("/apps").body;
+    assert!(
+        page.contains(&format!("data-old-token=\"{old_id}\"")),
+        "{page}"
+    );
+    assert!(page.contains("still valid"));
+    assert_eq!(
+        page.matches("data-enrolled=\"").count(),
+        1,
+        "one application, not two"
+    );
+
+    // Reported: the old token stops authenticating, the new one works, and
+    // the environment did not rotate.
+    host.done(&claim);
+    assert_eq!(reads(&server, &first.token, "API_KEY"), None);
+    assert_eq!(
+        reads(&server, &second.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    assert_eq!(
+        gv.generation("acme/prod"),
+        generation,
+        "replaced without rotating"
+    );
+    let page = b.get("/apps").body;
+    assert!(!page.contains("data-old-token") && page.contains("datawatch"));
+    assert!(web.records().iter().any(|r| {
+        r["action"] == "enrol-replace"
+            && r["result"]
+                .as_str()
+                .unwrap()
+                .starts_with("revoked the replaced token")
+    }));
+
+    // A replacement of a token that is not this environment's is refused
+    // before any step-up.
+    let key = HostKey::generate();
+    host.request("stranger", &key, Some(&"ab".repeat(16)));
+    let request = waiting_request(&mut b, "stranger");
+    let r = b.post(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read", "replace": "on" }),
+    );
+    assert_eq!(r.status, 400, "{}", r.body);
+
+    // Reported while its login is sealed: the old token cannot be revoked,
+    // which is said, by its id, and the new token still works.
+    let third_key = HostKey::generate();
+    let new_id = galata_vault::keys::TokenKeys::parse(&second.token)
+        .unwrap()
+        .id()
+        .to_hex();
+    let claim = host.request("datawatch", &third_key, Some(&new_id));
+    let request = waiting_request(&mut b, "datawatch");
+    b.critical(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read", "replace": "on" }),
+    );
+    let third = host.collect(&claim, &third_key);
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    host.done(&claim);
+    assert_eq!(
+        reads(&server, &third.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    assert_eq!(
+        reads(&server, &second.token, "API_KEY").as_deref(),
+        Some("k-1")
+    );
+    let mut b = web.unsealed();
+    let page = b.get("/apps").body;
+    assert!(
+        page.contains("revocation failed") && page.contains(&new_id),
+        "{page}"
+    );
+
+    // Revoking an application from the page is an ordinary revocation: a
+    // step-up, a rotation, and it is listed no more.
+    let third_id = galata_vault::keys::TokenKeys::parse(&third.token)
+        .unwrap()
+        .id()
+        .to_hex();
+    let r = b.post("/api/revoke", json!({ "env": "acme/prod", "id": third_id }));
+    assert_eq!(r.status, 202, "{}", r.body);
+    assert!(r.json()["lines"].to_string().contains("rotate"));
+    let step = r.json()["stepup"].as_u64().unwrap();
+    assert_eq!(b.confirm(step, PASSPHRASE).status, 200);
+    assert_eq!(reads(&server, &third.token, "API_KEY"), None);
+    assert_eq!(gv.generation("acme/prod"), generation + 1);
+    assert!(
+        !b.get("/apps")
+            .body
+            .contains(&format!("data-enrolled=\"{third_id}\""))
+    );
+}
+
+#[test]
+fn applications_and_dismissals_belong_to_the_login_that_answered() {
+    let server = Server::start();
+    let (_gv, web, mut b) = enrolment(&server, quick());
+    let host = web.app_host();
+    let mut second = web.second();
+
+    // A waiting request belongs to nobody: both logins see it.
+    let key = HostKey::generate();
+    let claim = host.request("datawatch", &key, None);
+    assert!(second.get("/apps").body.contains(&key.code()));
+    assert!(b.get("/apps").body.contains(&key.code()));
+
+    // The owner approves: it is the owner's application, and not listed
+    // for the other login, in its page or its activity.
+    approve(
+        &mut b,
+        "datawatch",
+        json!({ "env": "acme/prod", "scope": "read" }),
+    );
+    host.collect(&claim, &key);
+    host.done(&claim);
+    assert!(b.get("/apps").body.contains("data-enrolled=\""));
+    let other = second.get("/apps").body;
+    assert!(
+        !other.contains("data-enrolled=\"") && !other.contains("datawatch"),
+        "{other}"
+    );
+    assert!(!web.activity_of(SECOND).contains("datawatch"));
+    assert!(!web.ring(SECOND).join("apps.toml").exists());
+    let apps = std::fs::read_to_string(web.ring(OWNER).join("apps.toml")).unwrap();
+    assert!(apps.contains("datawatch") && !apps.contains("gvt1_"));
+    assert_eq!(
+        std::fs::metadata(web.ring(OWNER).join("apps.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // A login with no environment to grant cannot approve.
+    let key = HostKey::generate();
+    let claim = host.request("worker", &key, None);
+    let request = waiting_request(&mut second, "worker");
+    let r = second.post(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read" }),
+    );
+    assert_eq!(r.status, 400, "another login's environment: {}", r.body);
+
+    // Dismissed: the host is told it was refused, and nothing was minted.
+    let before = tokens_in(&mut b, "acme/prod");
+    let r = second.post("/api/enroll/dismiss", json!({ "request": request }));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(host.outcome(&claim)["outcome"], "refused");
+    assert_eq!(tokens_in(&mut b, "acme/prod"), before);
+    assert!(!b.get("/apps").body.contains("worker"));
+    assert!(
+        web.records_of(SECOND)
+            .iter()
+            .any(|r| r["action"] == "enrol-dismiss"
+                && r["target"].as_str().unwrap().starts_with("worker from"))
+    );
+    for login in [OWNER, SECOND] {
+        assert!(!web.activity_of(login).contains("gvt1_"));
+    }
+}
+
+// --------------------------------------------------------------- gv enroll
+
+/// An application host: a machine with no owner key and no configuration.
+struct Machine {
+    home: tempfile::TempDir,
+}
+
+impl Machine {
+    fn new() -> Machine {
+        Machine {
+            home: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.home.path().join(name)
+    }
+
+    /// `gv enroll` at `at`, in the background: it waits for a person.
+    fn enroll(
+        &self,
+        at: &str,
+        name: &str,
+        out: &Path,
+        replace: bool,
+    ) -> std::thread::JoinHandle<Output> {
+        let home = self.home.path().to_owned();
+        let mut args = vec![
+            "enroll".to_owned(),
+            "--at".to_owned(),
+            at.to_owned(),
+            "--name".to_owned(),
+            name.to_owned(),
+            "--out".to_owned(),
+            out.to_str().unwrap().to_owned(),
+        ];
+        if replace {
+            args.push("--replace".to_owned());
+        }
+        std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            // Token mode is configured, and points nowhere: enrolment
+            // needs neither a token nor an owner key.
+            common::gv(
+                &home,
+                &home,
+                &args,
+                b"",
+                &[
+                    ("GV_TOKEN_FILE", "/nonexistent/token"),
+                    ("GV_SERVER", "http://127.0.0.1:1"),
+                ],
+            )
+        })
+    }
+}
+
+/// Wait for `name`'s request to reach the Apps page; its id.
+fn wait_for_request(b: &mut Browser, name: &str) -> String {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let page = b.get("/apps").body;
+        if page.contains(&format!(">{name}<")) {
+            return waiting_request(b, name);
+        }
+        assert!(Instant::now() < until, "{name} never asked");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn texts(out: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn gv_enroll_writes_a_token_file_a_service_reads_with() {
+    let server = Server::start();
+    let (gv, web, mut b) = enrolment(&server, quick());
+    let machine = Machine::new();
+    let at = format!("http://{}", web.enrol_addr());
+    let out = machine.file("datawatch.gvt");
+
+    let waiting = machine.enroll(&at, "datawatch", &out, false);
+    let request = wait_for_request(&mut b, "datawatch");
+    let page = b.get("/apps").body;
+    let shown = page
+        .split("data-code>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap()
+        .to_owned();
+    b.critical(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read", "only": "API_KEY", "ttl": "90d" }),
+    );
+    let done = waiting.join().unwrap();
+    let (stdout, stderr) = texts(&done);
+    assert!(done.status.success(), "{stderr}");
+
+    // The host showed the code the page showed.
+    assert!(stderr.contains(&shown), "{shown} is not in:\n{stderr}");
+    // The file: private, and exactly the token.
+    assert_eq!(mode(&out), 0o600);
+    let token = std::fs::read_to_string(&out).unwrap();
+    assert!(token.starts_with("gvt1_") && !token.contains(char::is_whitespace));
+    assert!(galata_vault::keys::TokenKeys::parse(&token).is_ok());
+    // No temporary file is left beside it.
+    let beside: Vec<_> = std::fs::read_dir(machine.home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("enroll"))
+        .collect();
+    assert!(beside.is_empty(), "{beside:?}");
+    // What it printed: where to use it and when it expires, never the token.
+    assert!(
+        stdout.contains(&server.url) && stdout.contains("expires"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("mode 0600"));
+    assert!(!stdout.contains("gvt1_") && !stderr.contains("gvt1_"));
+
+    // A service in token mode reads the named secret with it, and no other.
+    let home = tempfile::tempdir().unwrap();
+    let service = |args: &[&str]| {
+        common::gv(
+            home.path(),
+            home.path(),
+            args,
+            b"",
+            &[
+                ("GV_SERVER", server.url.as_str()),
+                ("GV_TOKEN_FILE", out.to_str().unwrap()),
+            ],
+        )
+    };
+    let read = service(&[
+        "run",
+        "--only",
+        "API_KEY",
+        "--",
+        "sh",
+        "-c",
+        "printf %s \"$API_KEY\"",
+    ]);
+    assert!(
+        read.status.success(),
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&read.stdout), "k-1");
+    assert!(!service(&["get", "OTHER"]).status.success());
+
+    // The host reported: the application is listed as in place.
+    let page = b.get("/apps").body;
+    assert!(page.contains("datawatch") && !page.contains("has not reported"));
+
+    // The UI sealed or stopped changes nothing for the service.
+    assert_eq!(b.post("/api/lock", json!({})).status, 200);
+    assert!(service(&["get", "API_KEY"]).status.success());
+    drop(web);
+    assert!(service(&["get", "API_KEY"]).status.success());
+    drop(gv);
+}
+
+#[test]
+fn gv_enroll_replaces_the_token_in_its_file_only_with_a_new_one() {
+    let server = Server::start();
+    let (gv, web, mut b) = enrolment(&server, quick());
+    let machine = Machine::new();
+    let at = format!("http://{}", web.enrol_addr());
+    let out = machine.file("app.gvt");
+
+    let waiting = machine.enroll(&at, "app", &out, false);
+    let request = wait_for_request(&mut b, "app");
+    b.critical(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read" }),
+    );
+    assert!(waiting.join().unwrap().status.success());
+    let first = std::fs::read_to_string(&out).unwrap();
+    let generation = gv.generation("acme/prod");
+
+    // Without --replace an existing file is refused before anything is
+    // sent: no request reaches the page.
+    let refused = machine.enroll(&at, "app", &out, false).join().unwrap();
+    let (_, stderr) = texts(&refused);
+    assert!(!refused.status.success());
+    assert!(
+        stderr.contains("already exists") && stderr.contains("nothing was sent"),
+        "{stderr}"
+    );
+    assert!(!b.get("/apps").body.contains("data-request=\""));
+
+    // A replacement that is dismissed leaves the file as it was.
+    let waiting = machine.enroll(&at, "app", &out, true);
+    let request = wait_for_request(&mut b, "app");
+    assert!(
+        b.get("/apps").body.contains("replaces token"),
+        "the host said which token it holds"
+    );
+    assert_eq!(
+        b.post("/api/enroll/dismiss", json!({ "request": request }))
+            .status,
+        200
+    );
+    let failed = waiting.join().unwrap();
+    let (_, stderr) = texts(&failed);
+    assert!(!failed.status.success());
+    assert!(stderr.contains("dismissed"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), first, "untouched");
+    assert_eq!(reads(&server, &first, "API_KEY").as_deref(), Some("k-1"));
+
+    // Approved as a replacement: a new token in the file, the old one
+    // revoked once the host reported, and no rotation.
+    let waiting = machine.enroll(&at, "app", &out, true);
+    let request = wait_for_request(&mut b, "app");
+    b.critical(
+        "/api/enroll/approve",
+        json!({ "request": request, "env": "acme/prod", "scope": "read", "replace": "on" }),
+    );
+    let done = waiting.join().unwrap();
+    assert!(done.status.success(), "{}", texts(&done).1);
+    let second = std::fs::read_to_string(&out).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(mode(&out), 0o600);
+    assert_eq!(reads(&server, &second, "API_KEY").as_deref(), Some("k-1"));
+    assert_eq!(
+        reads(&server, &first, "API_KEY"),
+        None,
+        "the old token is revoked"
+    );
+    assert_eq!(gv.generation("acme/prod"), generation);
+
+    // A file that holds no token has nothing to replace: refused unsent.
+    let other = machine.file("notes.txt");
+    std::fs::write(&other, "not a token").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let refused = machine.enroll(&at, "app", &other, true).join().unwrap();
+    assert!(!refused.status.success());
+    assert!(texts(&refused).1.contains("does not hold a token"));
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "not a token");
+}
+
+#[test]
+fn gv_enroll_fails_by_name_and_writes_nothing() {
+    let server = Server::start();
+    let mut timings = quick();
+    timings.desk.lapse = Duration::from_secs(2);
+    let (_gv, mut web, _b) = enrolment(&server, timings);
+    let machine = Machine::new();
+    let at = format!("http://{}", web.enrol_addr());
+    let out = machine.file("app.gvt");
+    let failed = |waiting: std::thread::JoinHandle<Output>, says: &str| {
+        let done = waiting.join().unwrap();
+        let (stdout, stderr) = texts(&done);
+        assert!(!done.status.success(), "{says}: it succeeded");
+        assert!(stderr.contains(says), "{says} is not in:\n{stderr}");
+        assert!(!stdout.contains("gvt1_") && !stderr.contains("gvt1_"));
+        assert!(!out.exists(), "{says}: a file was written");
+    };
+
+    // Nobody answers: the request lapses, and the host is told so.
+    let waiting = machine.enroll(&at, "lapsing", &out, false);
+    failed(waiting, "the request lapsed");
+    assert!(web.refusals().iter().any(|r| r["action"] == "enrol-request"
+        && r["target"] == "lapsing"
+        && r["result"].as_str().unwrap().starts_with("lapsed")));
+
+    // The service restarts while the host waits: the request is gone.
+    web.stop();
+    web.timings.desk.lapse = Duration::from_secs(30);
+    web.start();
+    let mut b2 = web.unsealed();
+    let waiting = machine.enroll(&at, "restarted", &out, false);
+    wait_for_request(&mut b2, "restarted");
+    web.stop();
+    web.start();
+    failed(waiting, "no longer knows this request");
+
+    // What is collected is not a token: named, not quoted, and not written.
+    let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_at = format!("http://{}", fake.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut public = String::new();
+        for stream in fake.incoming() {
+            let mut stream = stream.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (head, body) = loop {
+                let n = stream.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&seen).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                }
+                assert!(n > 0, "the request broke off");
+            };
+            let answer = if head.starts_with("POST /request") {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                public = v["public"].as_str().unwrap().to_owned();
+                json!({ "v": wire::MARKER, "id": "00", "collect_secret": "11", "expires_in": 60 })
+            } else if head.starts_with("POST /collect") {
+                let sealed = wire::seal(
+                    &public,
+                    &wire::Grant {
+                        v: wire::MARKER.to_owned(),
+                        token: "definitely-not-a-token-zzz".to_owned(),
+                        server: "https://vault.example".to_owned(),
+                        expires_at: 1,
+                    },
+                )
+                .unwrap();
+                json!({ "v": wire::MARKER, "outcome": "ready", "sealed": sealed })
+            } else {
+                json!({ "v": wire::MARKER, "ok": true })
+            };
+            let answer = answer.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+        }
+    });
+    let done = machine
+        .enroll(&fake_at, "fooled", &out, false)
+        .join()
+        .unwrap();
+    let (stdout, stderr) = texts(&done);
+    assert!(!done.status.success());
+    assert!(
+        stderr.contains("is not a token; nothing was written"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("definitely-not-a-token") && !stdout.contains("definitely-not-a-token")
+    );
+    assert!(!out.exists());
+
+    // Something that is not an enrolment address says so.
+    let done = machine
+        .enroll(&server.url, "wrong-port", &out, false)
+        .join()
+        .unwrap();
+    assert!(!done.status.success());
+    assert!(
+        texts(&done).1.contains("not an enrolment address"),
+        "{}",
+        texts(&done).1
+    );
+    assert!(!out.exists());
 }

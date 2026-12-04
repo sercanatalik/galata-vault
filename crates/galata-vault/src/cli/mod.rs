@@ -57,6 +57,7 @@ mod command_line;
 mod config;
 mod configs;
 pub(crate) mod context;
+mod enroll;
 pub(crate) mod fsutil;
 mod keystore;
 mod kit;
@@ -177,6 +178,12 @@ pub fn dispatch(ctx: &mut Context, env: Option<&str>, command: Command) -> anyho
             command: None,
             config,
         } => mcp::exec(ctx, config.as_deref()),
+        Command::Enroll {
+            at,
+            name,
+            out,
+            replace,
+        } => enroll::enroll(ctx, &at, &name, &out, replace),
         Command::Ui { no_open } => ui_command(ctx, !no_open),
     }
 }

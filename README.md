@@ -145,10 +145,15 @@ it can decrypt.
 
 `gv-web` is `gv ui` for one always-on host on a
 [Tailscale](https://tailscale.com) network: the same pages, served behind
-`tailscale serve` to an allow-list of Tailscale logins. Owner keys sit in one
-file encrypted under a passphrase and are in memory only while a session has
-it unsealed; it seals again after 15 minutes idle. Minting, revoking,
-rotating and deleting each ask for the passphrase again. It is built from
+`tailscale serve` to an allow-list of Tailscale logins. Each login has a
+keyring of its own: one file encrypted under that login's passphrase, in
+memory only while that login has it unsealed; it seals again after 15
+minutes idle. Minting, revoking, rotating, deleting and creating a project
+each ask for the passphrase again. A project created there has its recovery
+kit handed to the browser once, before the project exists; no key of
+anything that exists leaves the host through the UI. An application host
+gets its token with `gv enroll`: it asks, you approve on the Apps page, and
+the token reaches the host encrypted to a key only it holds. It is built from
 this repository (`cargo build --release -p gv-web`) and is not yet part of a
 release. **A host that runs it can decrypt while it is unsealed**:
 [docs/hosted-ui.md](docs/hosted-ui.md) says what that costs and what limits

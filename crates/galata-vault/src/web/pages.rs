@@ -7,6 +7,8 @@ use maud::{Markup, html};
 use serde_json::json;
 
 use super::activity::{Kind, Record};
+use super::apps::{AppEntry, Expiry, expiry};
+use super::enroll::Waiting;
 use crate::Entry;
 use crate::browser::http::encode;
 use crate::browser::pages::{
@@ -57,19 +59,53 @@ pub fn unlock(bin: &str, login: &str, device: &str, wait: Option<&str>) -> Marku
     )
 }
 
-/// `/` before `gv-web init` has run: no passphrase form, because the first
-/// passphrase is set at the host's terminal, never over the network.
-pub fn uninitialised(bin: &str, login: &str, device: &str) -> Markup {
+/// `/` for an allow-listed login that has no keyring: it creates its own,
+/// under a passphrase it enters twice. Only that login is ever served this
+/// page, so only that login can claim the keyring.
+pub fn create_keyring(bin: &str, login: &str, device: &str) -> Markup {
     hosted_standalone(
         bin,
-        "not initialised",
-        "uninitialised",
+        "no keyring",
+        "create",
+        identity(login, device),
+        html! {
+            form.card.state data-create-form {
+                div.state-icon { (icon(KEY)) }
+                div.state-title { "create your keyring" }
+                div.state-body {
+                    span.b { (login) } " has no keyring on this host yet. a keyring holds the keys of your projects, encrypted under a passphrase only you know; no other login can open it, and yours opens no other."
+                }
+                label.field {
+                    span { "passphrase" }
+                    input.input type="password" name="passphrase" required autofocus autocomplete="new-password" spellcheck="false";
+                }
+                label.field {
+                    span { "passphrase, again" }
+                    input.input type="password" name="again" required autocomplete="new-password" spellcheck="false";
+                }
+                div.form-error data-form-error hidden {}
+                div.df { button.btn.sm type="submit" { "create keyring" } }
+                div.state-how {
+                    span.muted.small { "there is no reset: a lost passphrase loses this keyring, not the vaults, which are still reachable with their kits. the operator can also create it at a terminal on the host: " span.mono { (bin) " init --login " (login) } }
+                }
+            }
+        },
+    )
+}
+
+/// A login directory that could not be opened: not this login's, or
+/// readable by others. Nothing from it is served.
+pub fn broken_keyring(bin: &str, login: &str, device: &str, why: &str) -> Markup {
+    hosted_standalone(
+        bin,
+        "keyring not opened",
+        "broken",
         identity(login, device),
         state_card(
             TERMINAL,
-            "not initialised",
-            "this host has no sealed key store yet. it is created, with its passphrase, by a command run in a terminal on the host itself; this page cannot create it, so whoever opens it first cannot claim it.",
-            html! { span { "on the host:" } span.cmd { (bin) " init" } },
+            "this keyring was not opened",
+            why,
+            html! { span { "it is fixed on the host, not from this page" } },
         ),
     )
 }
@@ -234,6 +270,168 @@ pub fn keys(f: &Frame, held: &[HeldKey], server: &str) -> Markup {
     layout(f, "keys", html! { span.b { "keys" } }, body)
 }
 
+/// An enrolled application, and whether the server still registers its
+/// token.
+pub struct AppRow {
+    pub app: AppEntry,
+    /// The token was revoked somewhere else.
+    pub gone: bool,
+}
+
+/// `2026-12-04`, from seconds since the epoch.
+fn date(ts: i64) -> String {
+    fmt_time(ts).chars().take(10).collect()
+}
+
+/// The Apps page: enrolment requests waiting for a person, and the
+/// applications this login enrolled. It never shows a token: an enrolled
+/// token goes to its host encrypted, and nowhere else.
+pub fn apps(
+    f: &Frame,
+    enroll_origin: Option<&str>,
+    waiting: &[Waiting],
+    rows: &[AppRow],
+    envs: &[String],
+    now: i64,
+) -> Markup {
+    let body = html! {
+        section.card.panel {
+            div.ch {
+                div.ct { "applications" }
+                div.cd { "a host asks for its token with " span.mono { "gv enroll" } " and shows a code. approve it here and the token goes to that host encrypted to a key only it holds: it is shown in no page, copied to no clipboard and typed by nobody." }
+                div.ca {
+                    @match enroll_origin {
+                        Some(origin) => span.muted.small { "hosts enrol at " span.mono { (origin) } },
+                        None => span.muted.small data-enrol-off { "enrolment is off" },
+                    }
+                }
+            }
+            @match enroll_origin {
+                None => div.pad.first {
+                    div.alert {
+                        (icon(TERMINAL))
+                        div.at { "enrolment is off" }
+                        div.ad { "this service has no " span.mono { "enroll_origin" } " configured, so it opens no enrolment listener and no host can ask. applications enrolled earlier keep working: they read with their tokens from the vault server." }
+                    }
+                },
+                Some(origin) => {
+                    div.sub.pad.first { "waiting for an answer" }
+                    div.grid.t-apps {
+                        div.th { div { "application" } div { "from" } div { "code" } div { "asked" } }
+                        @for w in waiting {
+                            div.trow data-request=(w.id) {
+                                div.path { (icon(TERMINAL)) span.mono.b { (w.name) } }
+                                div.muted.mono.small { (w.address) }
+                                div { span.mono.b data-code { (w.code) } @if w.conflict { " " span.badge.destructive { "conflict" } } }
+                                div.muted.small { (w.age.as_secs() / 60) " min ago" }
+                            }
+                            div.trow.approve {
+                                @if w.conflict {
+                                    div.alert.fail {
+                                        (icon(ALERT))
+                                        div.at { "two requests show this code" }
+                                        div.ad { "the code no longer says which host is which, so neither can be approved. dismiss both and run " span.mono { "gv enroll" } " again on the host." }
+                                    }
+                                } @else if envs.is_empty() {
+                                    span.muted.small { "your keyring holds no environment to grant: add a key first" }
+                                } @else {
+                                    form.inline data-confirm-form="/api/enroll/approve" {
+                                        input type="hidden" name="request" value=(w.id);
+                                        select.input.sm name="env" aria-label="environment" {
+                                            @for e in envs { option value=(e) { (e) } }
+                                        }
+                                        select.input.sm name="scope" aria-label="scope" {
+                                            option value="read" { "read" }
+                                            option value="config" { "config" }
+                                            option value="append" { "append" }
+                                            option value="meta" { "meta" }
+                                        }
+                                        input.input.sm name="only" placeholder="only these names (optional)" autocomplete="off" spellcheck="false";
+                                        select.input.sm name="ttl" aria-label="lifetime" {
+                                            option value="30d" { "30 days" }
+                                            option value="90d" selected { "90 days" }
+                                            option value="365d" { "1 year" }
+                                        }
+                                        @if let Some(old) = &w.replaces {
+                                            label.muted.small {
+                                                input type="checkbox" name="replace" checked;
+                                                " replaces token " span.mono { (old.chars().take(8).collect::<String>()) }
+                                            }
+                                        }
+                                        button.btn.xs type="submit" { "approve: the code matches" }
+                                    }
+                                }
+                                button.btn.xs.ghost.danger type="button"
+                                    data-api="/api/enroll/dismiss"
+                                    data-body=(json!({ "request": w.id }).to_string()) {
+                                    "dismiss"
+                                }
+                            }
+                        }
+                        @if waiting.is_empty() {
+                            div.empty { "nobody is asking. on a host: " span.mono { "gv enroll --at " (origin) " --name <app> --out <token file>" } }
+                        }
+                    }
+                }
+            }
+            div.sub.pad { "enrolled by you" }
+            div.grid.t-apps {
+                div.th { div { "application" } div { "grant" } div { "expires" } div {} }
+                @for r in rows {
+                    @let a = &r.app;
+                    @let (days, state) = expiry(a.expires_at, now);
+                    div.trow data-enrolled=(a.token_id) {
+                        div.path {
+                            (icon(TERMINAL)) span.mono.b { (a.name) }
+                            span.muted.mono.small { " " (a.address) }
+                        }
+                        div {
+                            span.mono { (a.env) } " · " (a.scope)
+                            @if !a.only.is_empty() { span.muted.small { " · only " (a.only.join(", ")) } }
+                            span.muted.mono.small { " · " (a.token_id.chars().take(8).collect::<String>()) }
+                        }
+                        div {
+                            @if r.gone {
+                                span.badge.secondary { "revoked elsewhere" }
+                            } @else {
+                                span.mono { (date(a.expires_at)) } " · " (days) " days · "
+                                @match state {
+                                    Expiry::Ok => span.badge.secondary data-expiry { (state.label()) },
+                                    _ => span.badge.destructive data-expiry { (state.label()) },
+                                }
+                            }
+                        }
+                        div.acts {
+                            button.btn.xs.ghost.danger type="button"
+                                data-confirm-api="/api/revoke"
+                                data-body=(json!({ "env": a.env, "id": a.token_id }).to_string())
+                                data-title=(format!("Revoke {}'s token", a.name)) {
+                                (icon(TRASH)) "revoke"
+                            }
+                        }
+                    }
+                    @if !a.reported && a.problem.is_none() && !r.gone {
+                        div.trow.note { span.muted.small { "its host collected the token and has not reported it written to its file" } }
+                    }
+                    @if let Some(p) = &a.problem {
+                        div.trow.note { div.alert.fail { (icon(ALERT)) div.at { "needs you" } div.ad { (p) } } }
+                    }
+                    @if let (Some(old), Some(why)) = (&a.old_token, &a.old_state) {
+                        div.trow.note data-old-token=(old) {
+                            div.alert.amber { (icon(ALERT)) div.at { "the token it replaced, " span.mono { (old.chars().take(8).collect::<String>()) } } div.ad { (why) } }
+                        }
+                    }
+                }
+                @if rows.is_empty() { div.empty { "no application enrolled by this login yet" } }
+            }
+            div.cf {
+                span.muted.small { "to replace a token before it expires, run " span.mono { "gv enroll --replace" } " on its host: the old token is revoked, without rotating, once the host has the new one · revoking here rotates the environment, as any revocation does" }
+            }
+        }
+    };
+    layout(f, "apps", html! { span.b { "apps" } }, body)
+}
+
 fn kind_text(k: Kind) -> &'static str {
     match k {
         Kind::Session => "session",
@@ -251,6 +449,10 @@ fn went_wrong(result: &str) -> bool {
         .any(|p| result.starts_with(p))
 }
 
+/// The filter that shows the host's refused identities instead of this
+/// login's own activity.
+pub const REFUSALS: &str = "refusals";
+
 /// The activity page, newest first.
 pub fn activity(f: &Frame, records: &[Record], filter: Option<&str>) -> Markup {
     let chip = |name: &str, href: &str, on: bool| {
@@ -260,13 +462,14 @@ pub fn activity(f: &Frame, records: &[Record], filter: Option<&str>) -> Markup {
         section.card.panel {
             div.ch {
                 div.ct { "activity" }
-                div.cd { "what was done through this UI, by which Tailscale identity. it holds names, never a value, a config body, a token or the passphrase. it is this host's own record: the verified audit chain is under each environment's audit tab." }
+                div.cd { "what your login did through this UI. it holds names, never a value, a config body, a token, a key or the passphrase, and no other login's activity is listed here. it is this host's own record: the verified audit chain is under each environment's audit tab. refusals are the host's: every identity that was turned away, whoever it claimed to be." }
             }
             div.chips.first {
                 (chip("all", "/activity", filter.is_none()))
                 (chip("reveals", "/activity/reveals", filter == Some("reveals")))
                 (chip("changes", "/activity/changes", filter == Some("changes")))
                 (chip("step-ups", "/activity/step-ups", filter == Some("step-ups")))
+                (chip("refusals", "/activity/refusals", filter == Some(REFUSALS)))
             }
             div.grid.t-activity {
                 div.th { div { "time" } div { "who" } div { "kind" } div { "action" } div { "target" } div { "result" } }
@@ -310,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sealed_pages_offer_a_passphrase_only_once_initialised() {
+    fn the_sealed_page_asks_for_one_passphrase_and_creation_for_two() {
         let sealed = unlock("gv-web", "owner@example.com", "100.64.0.7", None).into_string();
         assert!(sealed.contains("type=\"password\"") && sealed.contains("data-unlock-form"));
         assert!(sealed.contains("owner@example.com") && sealed.contains("100.64.0.7"));
@@ -318,9 +521,15 @@ mod tests {
         let waiting = unlock("gv-web", "o", "d", Some("8 s")).into_string();
         assert!(waiting.contains("evaluated in 8 s"));
 
-        let bare = uninitialised("gv-web", "owner@example.com", "100.64.0.7").into_string();
-        assert!(bare.contains("gv-web init"));
-        assert!(!bare.contains("<form") && !bare.contains("type=\"password\""));
+        let bare = create_keyring("gv-web", "owner@example.com", "100.64.0.7").into_string();
+        assert!(bare.contains("data-create-form") && !bare.contains("data-unlock-form"));
+        assert_eq!(bare.matches("type=\"password\"").count(), 2);
+        assert!(bare.contains("gv-web init --login owner@example.com"));
+        assert!(bare.contains("there is no reset"));
+
+        let broken = broken_keyring("gv-web", "o@example.com", "d", "<b>why</b>").into_string();
+        assert!(!broken.contains("<form") && !broken.contains("type=\"password\""));
+        assert!(broken.contains("&lt;b&gt;why") && !broken.contains("<b>why"));
     }
 
     #[test]
@@ -364,6 +573,7 @@ mod tests {
             "/activity/reveals",
             "/activity/changes",
             "/activity/step-ups",
+            "/activity/refusals",
         ] {
             assert!(page.contains(&format!("href=\"{href}\"")), "{href}");
         }
@@ -374,6 +584,90 @@ mod tests {
         assert!(!went_wrong("ok") && !went_wrong("passed") && !went_wrong("asked"));
         assert!(!went_wrong("collected") && !went_wrong("idle"));
         assert!(!page.contains("<b>dev"));
+    }
+
+    #[test]
+    fn the_apps_page_states_each_expiry_and_never_a_token() {
+        let now = 1_800_000_000;
+        let day = 86_400;
+        let app = |name: &str, left: i64| AppRow {
+            app: AppEntry {
+                name: name.into(),
+                env: "acme/prod".into(),
+                token_id: format!("{:032x}", left + 7),
+                scope: "read".into(),
+                only: vec!["DB_URL".into()],
+                expires_at: now + left,
+                enrolled_at: now - day,
+                address: "100.64.0.40".into(),
+                reported: true,
+                old_token: None,
+                old_state: None,
+                problem: None,
+            },
+            gone: false,
+        };
+        let rows = [
+            app("thirty", 30 * day),
+            app("twentynine", 29 * day),
+            app("lapsed", 0),
+        ];
+        let page = apps(
+            &frame(),
+            Some("https://v.example:8444"),
+            &[],
+            &rows,
+            &[],
+            now,
+        )
+        .into_string();
+        let state = |name: &str| {
+            let row = page.split(&format!(">{name}<")).nth(1).unwrap();
+            let badge = row.split("data-expiry>").nth(1).unwrap();
+            badge.split('<').next().unwrap().to_owned()
+        };
+        assert_eq!(state("thirty"), "ok");
+        assert_eq!(state("twentynine"), "WARN");
+        assert_eq!(state("lapsed"), "EXPIRED");
+        assert!(page.contains("30 days") && page.contains("29 days") && page.contains("0 days"));
+        assert!(page.contains(&date(now + 30 * day)), "the date is shown");
+        assert!(page.contains("only DB_URL") && page.contains("100.64.0.40"));
+        assert!(!page.contains("gvt1_"));
+        assert!(page.contains("data-confirm-api=\"/api/revoke\""));
+
+        // A request with a hostile name is text; a conflict cannot be
+        // approved; off says so and offers nothing.
+        let waiting = [Waiting {
+            id: "r1".into(),
+            name: "<b>app".into(),
+            address: "100.64.0.41".into(),
+            code: "ABCD-EFGH".into(),
+            public: "age1x".into(),
+            replaces: None,
+            age: std::time::Duration::from_secs(125),
+            conflict: true,
+        }];
+        let envs = ["acme/prod".to_owned()];
+        let page = apps(
+            &frame(),
+            Some("https://v.example:8444"),
+            &waiting,
+            &[],
+            &envs,
+            now,
+        )
+        .into_string();
+        assert!(page.contains("&lt;b&gt;app") && !page.contains("<b>app"));
+        assert!(page.contains("ABCD-EFGH") && page.contains("2 min ago"));
+        assert!(page.contains("two requests show this code"));
+        assert!(
+            !page.contains("/api/enroll/approve"),
+            "a conflict offers no approval"
+        );
+        assert!(page.contains("/api/enroll/dismiss"));
+        let off = apps(&frame(), None, &waiting, &[], &envs, now).into_string();
+        assert!(off.contains("data-enrol-off") && !off.contains("ABCD-EFGH"));
+        assert!(!off.contains("/api/enroll/"));
     }
 
     #[test]

@@ -51,6 +51,10 @@ pub mod server_core;
 pub(crate) mod browser;
 #[cfg(feature = "cli")]
 pub mod cli;
+// The enrolment exchange between `gv enroll` and the hosted UI: the wire
+// only, so `gv` links nothing of `web`.
+#[cfg(feature = "cli")]
+pub mod enroll;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 

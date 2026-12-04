@@ -191,6 +191,92 @@ fn init_without_acknowledgement_leaves_nothing() {
 }
 
 #[test]
+fn a_held_init_is_finished_without_the_owner_it_began_with() {
+    let server = start();
+    let m = Machine::new();
+    let mut owner = m.owner();
+    let before = server.requests();
+
+    // Held and dropped: no request, no key, no project.
+    let held = owner.begin_init("acme", &server.url).unwrap().hold();
+    assert_eq!(held.path(), &p("acme"));
+    assert_eq!(held.server(), server.url);
+    assert!(!format!("{held:?}").contains("gvk1_"));
+    drop(held);
+    assert_eq!(server.requests(), before, "a dropped init asked nothing");
+    assert!(m.keys.names().is_empty() && owner.state().projects.is_empty());
+
+    // Held across other work on the same owner, then finished: the vault
+    // is created and the key stored, and the kit taken while it was held
+    // is the project's.
+    let held = owner.begin_init("acme", &server.url).unwrap().hold();
+    let kit = held.recovery_kit().render().unwrap();
+    assert!(
+        owner.state().projects.is_empty(),
+        "the owner is free meanwhile"
+    );
+    assert_eq!(server.requests(), before);
+    let info = owner.finish_init(held).unwrap();
+    assert_eq!(info.path, p("acme"));
+    assert_eq!(m.keys.names(), ["node:acme"]);
+    assert!(server.requests() > before);
+    let other = Machine::new();
+    let found = other.owner().recover(&Kit::parse(&kit).unwrap()).unwrap();
+    assert_eq!(found.root, p("acme"));
+
+    // Two inits of one name held at once: the second to finish is refused
+    // before anything is asked of the server.
+    let first = owner.begin_init("beta", &server.url).unwrap().hold();
+    let second = owner.begin_init("beta", &server.url).unwrap().hold();
+    owner.finish_init(first).unwrap();
+    let asked = server.requests();
+    let e = owner.finish_init(second).unwrap_err();
+    assert!(!e.vault_created());
+    assert_eq!(e.error().code(), code::PROJECT_EXISTS);
+    assert_eq!(server.requests(), asked);
+}
+
+/// A key store that keeps nothing: every write fails.
+struct NoRoom;
+
+impl galata_vault::KeyStore for NoRoom {
+    fn get(
+        &self,
+        _: &galata_vault::KeyName,
+    ) -> Result<Option<zeroize::Zeroizing<String>>, galata_vault::StoreError> {
+        Ok(None)
+    }
+
+    fn set(&self, key: &galata_vault::KeyName, _: &str) -> Result<(), galata_vault::StoreError> {
+        Err(galata_vault::StoreError::new(format!("{key}: no room")))
+    }
+
+    fn delete(&self, _: &galata_vault::KeyName) -> Result<(), galata_vault::StoreError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_init_that_fails_after_the_vault_exists_says_so() {
+    let server = start();
+    let state = Arc::new(MemoryStateStore::new());
+    let mut owner = Owner::open(Arc::new(NoRoom), state.clone()).unwrap();
+    let held = owner.begin_init("acme", &server.url).unwrap().hold();
+    let kit = held.recovery_kit().render().unwrap();
+    let e = owner.finish_init(held).unwrap_err();
+    assert!(
+        e.vault_created(),
+        "the vault exists, so the kit is the only copy of its key: {e}"
+    );
+    assert!(owner.state().projects.is_empty());
+
+    // And the kit is worth what the error says: it recovers the project.
+    let other = Machine::new();
+    let found = other.owner().recover(&Kit::parse(&kit).unwrap()).unwrap();
+    assert_eq!(found.root, p("acme"));
+}
+
+#[test]
 fn only_held_keys_are_stored_and_a_token_is_shown_once() {
     let server = start();
     let (m, mut owner) = project(

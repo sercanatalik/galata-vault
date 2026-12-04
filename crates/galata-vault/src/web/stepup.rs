@@ -48,6 +48,30 @@ pub enum Op {
     RemoveKey {
         path: EnvPath,
     },
+    /// Generate a project's key and recovery kit, and hold them for the
+    /// hand-over. Nothing is created by this.
+    BeginProject {
+        name: String,
+        server: String,
+    },
+    /// Create the project whose kit was handed over as `creation`.
+    CreateProject {
+        creation: u64,
+    },
+    /// Mint a token for the enrolment request `request`, and seal it to
+    /// `public`: the key the request carried when it was restated.
+    Enroll {
+        request: String,
+        name: String,
+        address: String,
+        public: String,
+        env: EnvPath,
+        scope: Scope,
+        ttl: u64,
+        only: Vec<String>,
+        /// The token this one replaces, once its host reports.
+        replaces: Option<TokenId>,
+    },
 }
 
 /// An operation waiting for its step-up.
@@ -92,6 +116,11 @@ impl Pendings {
     /// The held operation, if `id` is its id.
     pub fn get(&self, id: u64) -> Option<&Pending> {
         self.current.as_ref().filter(|p| p.id == id)
+    }
+
+    /// The held operation's id, if `is` says it is the one meant.
+    pub fn get_op(&self, is: impl FnOnce(&Op) -> bool) -> Option<u64> {
+        self.current.as_ref().filter(|p| is(&p.op)).map(|p| p.id)
     }
 
     /// Take the held operation to perform it, if `id` is its id.

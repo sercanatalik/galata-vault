@@ -251,6 +251,8 @@ async function stepUp(path, body) {
     finished = true;
     paint();
     if (r.token) { close(); tokenDialog(r.token, r.message); return; }
+    // A new project's kit is ready: the projects page takes it from here.
+    if (r.kit) { close(); location.assign('/projects'); return; }
     state.textContent = r.message;
     dot.className = 'dot ok';
     field.hidden = true;
@@ -328,6 +330,44 @@ function tokenDialog(id, message) {
   });
 }
 
+// A new project's recovery kit, once, saved as a file by this browser. It
+// is held here only long enough to be handed to the download, and it is for
+// a project that does not exist yet.
+async function kitDownload(btn) {
+  btn.disabled = true;
+  let r;
+  try {
+    r = await fetch('/api/project/kit', {
+      method: 'POST', headers: HEADERS, body: JSON.stringify({ id: Number(btn.dataset.kitDownload) }),
+      credentials: 'same-origin', cache: 'no-store',
+    });
+  } catch (_) { show('stopped'); return; }
+  if (r.status === 401) { show('locked'); return; }
+  if (!r.ok) {
+    let j = {};
+    try { j = await r.json(); } catch (_) { /* empty body */ }
+    toast('not handed over', j.message || ('HTTP ' + r.status));
+    btn.disabled = false;
+    return;
+  }
+  const named = /filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '');
+  const file = named ? named[1] : 'recovery.gvkit';
+  let blob = await r.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  blob = null;
+  const steps = btn.closest('[data-pending-project]');
+  btn.hidden = true;
+  $$('[data-kit-taken], [data-kit-stored]', steps).forEach(e => { e.hidden = false; });
+  toast('kit downloaded', file + ' · it is the only copy of this project\'s key. store it before you confirm; it cannot be downloaded again.');
+}
+
 function unlockPage() {
   const form = $('[data-unlock-form]');
   if (!form) return;
@@ -360,6 +400,41 @@ function unlockPage() {
   });
 }
 
+// A keyring for a login that has none: the passphrase, twice, sent once.
+function createPage() {
+  const form = $('[data-create-form]');
+  if (!form) return;
+  const err = $('[data-form-error]', form);
+  const first = $('input[name=passphrase]', form);
+  const again = $('input[name=again]', form);
+  const button = $('button[type=submit]', form);
+  form.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    button.disabled = true;
+    const body = JSON.stringify({ passphrase: first.value, again: again.value });
+    first.value = '';
+    again.value = '';
+    let r;
+    let j = {};
+    try {
+      r = await fetch('/keyring/create', {
+        method: 'POST', headers: HEADERS, body, credentials: 'same-origin', cache: 'no-store',
+      });
+      try { j = await r.json(); } catch (_) { /* empty body */ }
+    } catch (_) {
+      err.textContent = 'gv-web is not answering';
+      err.hidden = false;
+      button.disabled = false;
+      return;
+    }
+    if (r.ok) { location.replace('/keys'); return; }
+    err.textContent = j.message || ('refused (HTTP ' + r.status + ')');
+    err.hidden = false;
+    button.disabled = false;
+    first.focus();
+  });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   const body = document.body;
 
@@ -374,6 +449,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   if (body.dataset.page === 'unlock') { unlockPage(); return; }
+  if (body.dataset.page === 'create') { createPage(); return; }
   if (!body.hasAttribute('data-app')) return;
 
   const seal = $('[data-seal-countdown]');
@@ -398,6 +474,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!t || t.disabled) return;
     if (t.matches('[data-reveal]')) { ev.preventDefault(); reveal(t); }
     else if (t.matches('[data-copy]')) { ev.preventDefault(); copy(t); }
+    else if (t.matches('[data-kit-download]')) { ev.preventDefault(); kitDownload(t); }
     else if (t.matches('[data-api]')) { ev.preventDefault(); action(t); }
     else if (t.matches('[data-confirm-api]')) {
       ev.preventDefault();

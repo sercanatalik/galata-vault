@@ -2313,3 +2313,101 @@ fn minting_reports_one_json_object_on_request() {
     assert!(plain.trim().starts_with("gvt1_") && plain.trim().lines().count() == 1);
     assert!(!plain.contains('{'));
 }
+
+/// A listener that counts connections: what "nothing was sent" is checked
+/// against.
+fn silent_listener() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (at, hits)
+}
+
+#[test]
+fn enroll_refuses_before_sending_anything() {
+    let server = Server::start();
+    let gv = Gv::new(&server);
+    let out = gv.file("app.gvt");
+    let out_arg = out.to_str().unwrap();
+    let (at, hits) = silent_listener();
+
+    // Plain HTTP to a routable host: the token would cross the network in
+    // clear to whoever answers.
+    for routable in [
+        "http://vault.example.com:8444",
+        "http://100.64.0.5:8444",
+        "ftp://x",
+    ] {
+        let said = gv.fail(
+            &[
+                "enroll", "--at", routable, "--name", "app", "--out", out_arg,
+            ],
+            b"",
+        );
+        assert!(
+            said.contains("enrolment address") && said.contains("https://"),
+            "{said}"
+        );
+        assert!(said.contains("nothing was sent"), "{said}");
+    }
+    // A name that could imitate something on the approver's page.
+    let said = gv.fail(
+        &[
+            "enroll",
+            "--at",
+            &at,
+            "--name",
+            "Not A Name",
+            "--out",
+            out_arg,
+        ],
+        b"",
+    );
+    assert!(
+        said.contains("--name") && said.contains("nothing was sent"),
+        "{said}"
+    );
+    // An existing file, without --replace.
+    std::fs::write(&out, "something already here").unwrap();
+    let said = gv.fail(
+        &["enroll", "--at", &at, "--name", "app", "--out", out_arg],
+        b"",
+    );
+    assert!(
+        said.contains("already exists") && said.contains("--replace"),
+        "{said}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "something already here"
+    );
+    // A directory that does not exist.
+    let nowhere = gv.file("missing/app.gvt");
+    let said = gv.fail(
+        &[
+            "enroll",
+            "--at",
+            &at,
+            "--name",
+            "app",
+            "--out",
+            nowhere.to_str().unwrap(),
+        ],
+        b"",
+    );
+    assert!(said.contains("is not a directory"), "{said}");
+
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a refused enrolment connected to the address"
+    );
+    assert!(server.seen().is_empty(), "and to no vault server");
+}

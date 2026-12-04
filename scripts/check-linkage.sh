@@ -24,6 +24,11 @@
 # (`crate::browser`). gv-web in turn is not a server: it links no database
 # and no axum.
 #
+# The enrolment exchange (`enroll`, which `gv enroll` and gv-web share) hands
+# a token to an application host, encrypted to that host. The server takes no
+# part in it: the serving modules may not name `crate::enroll`, and the age
+# crate it encrypts with is already one the server feature set must not link.
+#
 # Usage: check-linkage.sh [check|plant|plants|targets|expect] [root]
 
 set -uo pipefail
@@ -59,6 +64,7 @@ case "$VERB" in
         echo "dependency"
         echo "module"
         echo "web"
+        echo "enroll"
         exit 0
         ;;
     expect)
@@ -69,6 +75,9 @@ case "$VERB" in
                 ;;
             web)
                 echo "server names crate::web"
+                ;;
+            enroll)
+                echo "server names crate::enroll"
                 ;;
             *)
                 echo "chacha20poly1305"
@@ -87,6 +96,12 @@ case "$VERB" in
                 # The server reaching for the hosted UI, and so for the
                 # sealed owner keys.
                 printf '\n#[allow(unused_imports)]\nuse crate::web::sealed::SealedStore;\n' \
+                    >>"$ROOT/crates/galata-vault/src/server/hygiene.rs"
+                ;;
+            enroll)
+                # The server reaching for the enrolment exchange, and so
+                # for a token on its way to a host.
+                printf '\n#[allow(unused_imports)]\nuse crate::enroll::HostKey;\n' \
                     >>"$ROOT/crates/galata-vault/src/server/hygiene.rs"
                 ;;
             *)
@@ -151,12 +166,12 @@ module_rule() {
         fi
     done
 }
-module_rule server      keys seal client cli mcp web browser
-module_rule server_core keys seal client cli mcp web browser
-module_rule backend     keys seal client cli mcp web browser
+module_rule server      keys seal client cli mcp web browser enroll
+module_rule server_core keys seal client cli mcp web browser enroll
+module_rule backend     keys seal client cli mcp web browser enroll
 module_rule client      seal
 
 if (( failed )); then
     exit 1
 fi
-echo "linkage: ok. the server feature set links no value or name crypto and no page templates, the SDK links no database, HTTP server or runtime, gv-web links no database or axum, and the serving modules name no client-side crypto and nothing of the hosted UI"
+echo "linkage: ok. the server feature set links no value or name crypto and no page templates, the SDK links no database, HTTP server or runtime, gv-web links no database or axum, and the serving modules name no client-side crypto, nothing of the hosted UI and nothing of the enrolment exchange"

@@ -16,9 +16,17 @@ accounts. A project is a key you generate. Everything is encrypted and signed
 on your machine, and the server (or an in-process backend) stores only
 ciphertext it cannot read, under signatures it cannot forge.
 
-galata-vault is a Rust library first: the `galata-vault` SDK. Built on it are
-the `gv` command line, a Python package, a server that cannot decrypt, and a
-metadata-only MCP server for AI agents.
+galata-vault is a Rust library first: the `galata-vault` SDK. Built on it are:
+
+| | What it is |
+|---|---|
+| [`gv`](#the-command-line) | The command line: projects, environments, secrets, config documents, tokens, and `gv run` to start a process with its secrets |
+| [`gv ui`](#gv-ui) | The vault in a browser tab on your own machine, on loopback |
+| [`gv-server`](#the-server) | A server that stores ciphertext and cannot decrypt it |
+| [`gv-web`](#gv-web-the-ui-on-a-host-you-run) | The same UI on one always-on host of a Tailscale network, reachable from any of your devices, with a keyring per login |
+| [`gv enroll`](#gv-enroll-a-host-asks-for-its-own-token) | How an application host gets its token without anyone copying it |
+| [`gv-mcp`](docs/guide.md#for-ai-agents-metadata-only) | A metadata-only MCP server for AI agents: it can list and verify, never read a value |
+| [Python](#python) | `pip install galata-vault`: a token client, with `gv` bundled |
 
 It is a general-purpose tool, and it is also the configuration and secret
 store of [Galata](#part-of-galata), a low-latency algorithmic trading
@@ -49,7 +57,21 @@ curl --proto '=https' --tlsv1.2 -LsSf \
 Python package, or `cargo install --git https://github.com/sercanatalik/galata-vault gv`.
 Each [GitHub release](https://github.com/sercanatalik/galata-vault/releases)
 also carries a PowerShell installer for `gv`, and shell installers for
-`gv-server` and `gv-mcp`. Every binary has a GitHub artifact attestation:
+`gv-server`, `gv-mcp` and `gv-web`:
+
+```sh
+base=https://github.com/sercanatalik/galata-vault/releases/latest/download
+curl --proto '=https' --tlsv1.2 -LsSf $base/gv-server-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf $base/gv-web-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf $base/gv-mcp-installer.sh | sh
+```
+
+| Binary | Linux x86_64, aarch64 | macOS Intel, Apple Silicon | Windows x86_64 |
+|---|---|---|---|
+| `gv` | yes | yes | yes |
+| `gv-server`, `gv-mcp`, `gv-web` | yes | yes | no |
+
+Every binary has a GitHub artifact attestation:
 `gh attestation verify <file> --repo sercanatalik/galata-vault`.
 
 ## The SDK
@@ -92,7 +114,31 @@ gv run --env acme/prod -- ./deploy               # secrets arrive as environment
 gv token mint --scope read --env acme/prod       # for CI: GV_TOKEN + GV_SERVER
 gv config set app --format toml --env acme/prod < app.toml
 gv ui                                            # the vault in your browser, on loopback
+gv enroll --at https://vault.example-tailnet.ts.net:8444 \
+          --name deploy --out deploy.gvt         # on a host: ask for a token, approved in gv-web
 ```
+
+Two ways to hold a vault, and `gv` picks by what it is given:
+
+- **As an owner**, with a project key in the operating system's keychain:
+  everything above.
+- **With a token** (`GV_TOKEN` or `GV_TOKEN_FILE`, and `GV_SERVER`): what the
+  token's scope allows and nothing else. This is how CI and services run.
+
+| Token scope | Can | Holds |
+|---|---|---|
+| `meta` | list names, history, audit, status | the name key; nothing that decrypts |
+| `append` | create and update secrets and configs; never read | the name key and both writer keys |
+| `read` | list and read secrets and configs, optionally only listed secret names | the vault key and the config key |
+| `config` | read configs, never a secret | the config key |
+| `config-write` | as `config`, and write configs | the config key and its writer key |
+| `admin` | read and write everything, list tokens | every key of the generation |
+
+A token can be given an expiry. Minting, rotation, rekey and deleting an
+environment need the owner key, whatever a token's scope. Revoking a token
+that holds a key rotates the vault, because a key that was handed out cannot
+be taken back; [docs/guide.md](docs/guide.md#tokens-and-what-revocation-means)
+says what that does and does not undo.
 
 ### `gv ui`
 
@@ -143,22 +189,89 @@ it can decrypt.
 
 ### `gv-web`: the UI on a host you run
 
+![The Apps page of gv-web: a host named demo is waiting with the code
+JMVA-9H1P, beside the controls to choose its environment, scope and lifetime
+and approve it](docs/images/gv-web-apps.png)
+
 `gv-web` is `gv ui` for one always-on host on a
-[Tailscale](https://tailscale.com) network: the same pages, served behind
-`tailscale serve` to an allow-list of Tailscale logins. Each login has a
-keyring of its own: one file encrypted under that login's passphrase, in
-memory only while that login has it unsealed; it seals again after 15
-minutes idle. Minting, revoking, rotating, deleting and creating a project
-each ask for the passphrase again. A project created there has its recovery
-kit handed to the browser once, before the project exists; no key of
-anything that exists leaves the host through the UI. An application host
-gets its token with `gv enroll`: it asks, you approve on the Apps page, and
-the token reaches the host encrypted to a key only it holds. It is built from
-this repository (`cargo build --release -p gv-web`) and is not yet part of a
-release. **A host that runs it can decrypt while it is unsealed**:
-[docs/hosted-ui.md](docs/hosted-ui.md) says what that costs and what limits
-it, and [deploy/README.md](deploy/README.md#on-a-tailnet) how to run
-`gv-server` on a tailnet with or without it.
+[Tailscale](https://tailscale.com) network: the same pages, reachable from
+any of your devices, served behind `tailscale serve`. It is released with
+`gv` since 0.6.0. It adds no sign-in of its own: who you are is the
+Tailscale login that `tailscale serve` reports, so if you sign in to your
+tailnet with Google, that is how you sign in here.
+
+- **An allow-list decides who is served.** A login that is not on `allow`,
+  and a tagged device with no login at all, get an empty `403`.
+- **A keyring per login.** Each allowed login has its own keys, in one file
+  encrypted under that login's own passphrase (age, scrypt). A login reaches
+  no keyring but its own; a second person on the tailnet is a second,
+  separate keyring. A new login creates its keyring in the browser.
+- **Sealed unless someone is using it.** Keys are in memory only while that
+  login has unsealed them. They are sealed again after 15 minutes idle, on
+  lock, and whenever the service stops.
+- **The passphrase again for anything that matters.** Minting, revoking,
+  rotating, deleting an environment, creating a project and approving a
+  host each ask for it, and say exactly what will be done first.
+- **Create a project from the browser.** The key is generated on the host,
+  and its recovery kit is downloaded once, before the project exists.
+  Nothing is created until you confirm the kit is stored.
+- **No key of anything that exists leaves the host through the UI.**
+  Exporting a key or a kit, and rekey, stay in `gv`.
+- **An activity log per login** records who did what, from which device,
+  and never a value, token, key or passphrase.
+
+**A host that runs it can decrypt while it is unsealed**, and so can root on
+that host. [docs/hosted-ui.md](docs/hosted-ui.md) says what that costs and
+what limits it, and [deploy/README.md](deploy/README.md#on-a-tailnet) how to
+run `gv-server` on a tailnet with or without it.
+
+```sh
+gv-web check --config /etc/gv-web/config.toml    # validate, and report the passphrase cost
+gv-web --config /etc/gv-web/config.toml          # serve, on loopback only
+tailscale serve --bg --https=8443 http://127.0.0.1:8751   # the UI, for people
+tailscale serve --bg --https=8444 http://127.0.0.1:8752   # enrolment, for application hosts
+```
+
+### `gv enroll`: a host asks for its own token
+
+A service needs a token, and a token is a secret. `gv enroll` gets one onto
+a host without anyone printing, pasting or copying it:
+
+```mermaid
+sequenceDiagram
+    participant H as application host
+    participant W as gv-web
+    participant Y as you, in a browser
+    H->>W: gv enroll: a public key made for this request
+    H-->>H: prints a code, e.g. KWKW-QH1M
+    W->>Y: Apps page: the request and its code
+    Y->>W: same code? choose environment, scope, names, lifetime; passphrase
+    W->>H: the token, encrypted to that public key
+    H-->>H: written to the token file, mode 0600
+```
+
+```sh
+# On the application host. No token, owner key or GV_SERVER needed.
+gv enroll --at https://vault.example-tailnet.ts.net:8444 --name datawatch --out /etc/datawatch/vault.gvt
+
+# From then on:
+GV_SERVER=https://vault.example-tailnet.ts.net GV_TOKEN_FILE=/etc/datawatch/vault.gvt gv run -- ./datawatch
+```
+
+- The token is shown in no page, held in no file of the UI host, and printed
+  nowhere. Only the host that asked can decrypt it.
+- You decide what it gets. The host sends only its name and a public key;
+  the environment, scope, names and lifetime are chosen on the Apps page and
+  restated before the passphrase.
+- A token nobody collects within two minutes is revoked.
+- `gv enroll --replace` renews: the old token is revoked, without rotating
+  the vault, once the new one is in place. The Apps page shows each host's
+  grant and when its token expires.
+- Hosts enrol on a port of their own, so an application host needs no
+  access to the UI.
+
+[docs/guide.md](docs/guide.md) walks through it, and
+[docs/hosted-ui.md](docs/hosted-ui.md) specifies the exchange.
 
 `gv-server local` needs no configuration and listens on loopback. For other
 machines you trust, run a configured `gv-server` behind a TLS-terminating
@@ -180,7 +293,10 @@ it asked for and no more.
 | `backend` | `storage` | SQLite storage and journal records |
 | `server_core` | `server-core` | the server's rules, with no HTTP, async or decryption code |
 | `server` | `server` | the HTTP API, an axum shell over the core |
-| `cli` | `cli`, `ui` | `gv`, and a library another binary can brand and extend |
+| `cli` | `cli`, `ui` | `gv` and `gv ui`, and a library another binary can brand and extend |
+| `enroll` | `cli` | the `gv-enroll v1` exchange between `gv enroll` and `gv-web` |
+| `browser` | `ui`, `web` | the pages and assets `gv ui` and `gv-web` share |
+| `web` | `web` | the hosted UI, `gv-web`: it links the SDK, so it can decrypt |
 | `mcp` | `mcp` | the metadata-only MCP server |
 
 The split is load-bearing, not cosmetic: `server` does not enable `sdk`, so a
@@ -188,23 +304,27 @@ server build links no value or name crypto at all, and the SDK's default
 build links no database, HTTP server or async runtime.
 [`scripts/check-linkage.sh`](scripts/check-linkage.sh) proves both from the
 dependency graph, and checks that the serving modules name no client-side
-crypto.
+crypto, the hosted UI or the enrolment exchange.
 
-The three binaries live in unpublished crates that wrap those modules
-(`crates/gv`, `crates/gv-server`, `crates/gv-mcp`), which is how each keeps
-its own release target list. `gv-py` is the Python package (PyPI:
+The four binaries live in unpublished crates that wrap those modules
+(`crates/gv`, `crates/gv-server`, `crates/gv-mcp`, `crates/gv-web`), which
+is how each keeps its own release target list. `gv-py` is the Python package (PyPI:
 `galata-vault`); `gv-adversary` and `gv-conformance` are the malicious-server
 harness and the conformance suite. [ARCHITECTURE.md](ARCHITECTURE.md) maps
 it all.
 
 ## Documentation
 
-- [docs/spec/](docs/spec/README.md): the protocol, with test vectors in
-  `testdata/vectors/v1/` and a conformance suite
-- [docs/threat-model.md](docs/threat-model.md) and [ARCHITECTURE.md](ARCHITECTURE.md)
-- [docs/guide.md](docs/guide.md): concepts and the command line
-- [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md),
-  [RELEASING.md](RELEASING.md)
+| Document | What it answers |
+|---|---|
+| [docs/guide.md](docs/guide.md) | Concepts and the command line: the key tree, delegation and rekey, tokens and revocation, enrolment, config documents, durability |
+| [docs/local-ui.md](docs/local-ui.md) | `gv ui`: what it does, what it refuses to do, and its threat model |
+| [docs/hosted-ui.md](docs/hosted-ui.md) | `gv-web`: identity, keyrings, sealing, the step-up, project creation, enrolment and its wire format, threats and residual risks, a manual checklist |
+| [deploy/README.md](deploy/README.md) | Running `gv-server`, alone, behind a proxy, or on a tailnet with `gv-web`; [deploy/apple-container/](deploy/apple-container/README.md) runs both in one container on a Mac |
+| [docs/threat-model.md](docs/threat-model.md) | What each actor can and cannot do, and which test or guard backs each claim |
+| [docs/spec/](docs/spec/README.md) | The protocol, with test vectors in `testdata/vectors/v1/` and a conformance suite |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | A map of the code and the rule that keeps decryption out of the server |
+| [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), [RELEASING.md](RELEASING.md) | Reporting a vulnerability, every change, and how a release is cut |
 
 All of it is also on the documentation site,
 <https://sercanatalik.github.io/galata-vault/>, built from this repository by
@@ -249,7 +369,9 @@ never as a path or git dependency. How it is wired is described in
 | Item | Status |
 |---|---|
 | One published crate in place of ten, with the server/SDK split enforced by features | done in 0.4.0 |
-| Refuse at startup a database whose tables do not match its schema version | done, in the next release |
+| Refuse at startup a database whose tables do not match its schema version | done in 0.5.0 |
+| `gv-web`: the UI on a tailnet host, with a keyring per login, project creation in the browser, and `gv enroll` | done in 0.6.0 |
+| Passkey (WebAuthn) unlock and step-up in `gv-web`, beside the passphrase | next |
 | Deprecate the nine crates that 0.4.0 folded into `galata-vault` (still on crates.io at 0.2.0) | next |
 | Homebrew tap for `gv`, `gv-server` and `gv-mcp` | planned; see [RELEASING.md](RELEASING.md) |
 | **1.0**: an external security review published under `audit/` with every high-severity finding fixed, the wire and file formats declared frozen in [docs/spec/](docs/spec/README.md), and OpenSSF Best Practices "passing" | before 1.0 |

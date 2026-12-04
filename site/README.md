@@ -58,7 +58,10 @@ The landing page does not hot-reload under `--serve`; open
 The site lives at `https://sercanatalik.github.io/galata-vault/`. The
 workflow builds on every push to `main` and deploys with
 `actions/deploy-pages`; the book is at `/docs/` under that address. Two
-repository settings were needed once, and are set:
+repository settings were needed once, and are set. Pages is switched off
+when a repository is made private on a plan without private Pages, and
+stays off when it is made public again: the deploy then fails at
+`configure-pages` until the second setting is made again.
 
 1. Actions enabled for the repository.
 2. Settings, Pages, "Build and deployment", source: **GitHub Actions**

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>galata vault</title>
-<meta name="description" content="End-to-end-encrypted secrets and config documents for software, with no accounts: a Rust SDK, the gv command line, a Python package, a server that cannot decrypt, and a metadata-only MCP server.">
+<meta name="description" content="End-to-end-encrypted secrets and config documents for software, with no accounts: a Rust SDK, the gv command line, a Python package, a server that cannot decrypt, a browser UI for your machine or your tailnet, token enrolment for application hosts, and a metadata-only MCP server.">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="alternate icon" href="assets/favicon-32.png" type="image/png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -197,6 +197,7 @@
     </a>
     <nav class="nav" aria-label="Site">
       <a href="docs/docs/guide.html">Guide</a>
+      <a class="hide-sm" href="docs/docs/hosted-ui.html">Hosted UI</a>
       <a class="hide-sm" href="docs/docs/spec/index.html">Specification</a>
       <a class="hide-sm" href="docs/docs/threat-model.html">Threat model</a>
       <a href="https://github.com/sercanatalik/galata-vault">
@@ -210,7 +211,7 @@
 <main class="wrap">
   <section class="hero">
     <div>
-      <div class="eyebrow">Rust SDK · gv command line · Python · server · MCP</div>
+      <div class="eyebrow">Rust SDK · gv command line · Python · server · browser UI · MCP</div>
       <h1>End-to-end-encrypted secrets and config, with no accounts.</h1>
       <p class="lead">A project is a key you generate. Everything is encrypted and signed on your machine, and the server stores only ciphertext it cannot read, under signatures it cannot forge.</p>
       <div class="cta">
@@ -220,9 +221,11 @@
     </div>
     <div class="install">
 <pre class="shell"><span class="p">$ </span>cargo add galata-vault
-<span class="p">$ </span>cargo binstall galata_vault::cli
-<span class="p">$ </span>pip install galata-vault</pre>
-      <small>Every release binary carries a GitHub artifact attestation.</small>
+<span class="p">$ </span>pip install galata-vault
+<span class="p">$ </span>curl -LsSf --proto '=https' --tlsv1.2 \
+    https://github.com/sercanatalik/galata-vault/\
+    releases/latest/download/gv-installer.sh | sh</pre>
+      <small>The SDK, the Python package (with gv), and gv itself. <a href="https://github.com/sercanatalik/galata-vault/releases/latest">Each release</a> also carries installers for gv-server, gv-web and gv-mcp, and every binary has a GitHub artifact attestation.</small>
     </div>
   </section>
 
@@ -263,7 +266,22 @@
       <article class="card">
         <div class="name">gv ui</div>
         <h3>The vault in your browser</h3>
-        <p>A local UI on loopback, with its own threat model in the docs.</p>
+        <p>A local UI on loopback, behind a single-use link. No key or token reaches the page, and anything critical waits for a yes in the terminal.</p>
+      </article>
+      <article class="card">
+        <div class="name">gv config</div>
+        <h3>Config documents, beside the secrets</h3>
+        <p>Whole TOML, JSON, YAML or text files, versioned like secrets and under keys of their own, so a token can read the configs and never a secret.</p>
+      </article>
+      <article class="card">
+        <div class="name">gv-web</div>
+        <h3>The same UI, from any of your devices</h3>
+        <p>For one always-on host on a Tailscale network. Your tailnet login is your sign-in, each login has a keyring of its own under its own passphrase, and it seals after 15 minutes idle.</p>
+      </article>
+      <article class="card">
+        <div class="name">gv enroll</div>
+        <h3>Tokens nobody copies</h3>
+        <p>A host asks for its token and shows a code. You approve it in the browser, and the token arrives encrypted to a key only that host holds.</p>
       </article>
     </div>
   </section>
@@ -311,6 +329,27 @@
 <span class="p">$ </span>gv config set app --format toml --env acme/prod &lt; app.toml
 <span class="p">$ </span>gv ui</pre>
   </section>
+
+  <section class="block flow">
+    <div>
+      <h2>From any device, on your own tailnet</h2>
+      <p><code>gv-web</code> serves the vault's pages from one host you run, behind <code>tailscale serve</code>. It adds no sign-in of its own: the Tailscale login is the identity, an allow-list decides who is served, and each login unseals its own keyring with its own passphrase.</p>
+      <p>Minting, revoking, rotating, deleting, creating a project and approving a host each ask for the passphrase again. A new project's recovery kit is downloaded once, before the project exists.</p>
+      <p>A host that runs it can decrypt while it is unsealed. The docs say what that costs and what limits it.</p>
+      <a class="more" href="docs/docs/hosted-ui.html">Read what the hosted UI does and refuses to do</a>
+    </div>
+<pre class="shell"><span class="p"># on the vault host</span>
+<span class="p">$ </span>gv-web check --config /etc/gv-web/config.toml
+<span class="p">$ </span>gv-web --config /etc/gv-web/config.toml
+<span class="p">$ </span>tailscale serve --bg --https=8443 http://127.0.0.1:8751
+<span class="p">$ </span>tailscale serve --bg --https=8444 http://127.0.0.1:8752
+
+<span class="p"># on an application host; approve it in the browser</span>
+<span class="p">$ </span>gv enroll --at https://vault.example-tailnet.ts.net:8444 \
+    --name datawatch --out /etc/datawatch/vault.gvt
+<span class="p">gv:     code  KWKW-QH1M</span>
+<span class="p">$ </span>GV_TOKEN_FILE=/etc/datawatch/vault.gvt gv run -- ./datawatch</pre>
+  </section>
 </main>
 
 <footer>
@@ -320,6 +359,7 @@
       <span>Licensed MIT. The name Galata Vault is the project's.</span>
     </div>
     <nav aria-label="Project">
+      <a href="docs/deploy/index.html">Running a server</a>
       <a href="docs/SECURITY.html">Security policy</a>
       <a href="docs/CHANGELOG.html">Changelog</a>
       <a href="docs/">All docs</a>

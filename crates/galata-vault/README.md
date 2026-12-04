@@ -3,7 +3,7 @@
 End-to-end-encrypted secrets and config documents with no accounts: the
 galata-vault Rust SDK. Values are encrypted, decrypted and
 verified on this side; the server only ever stores ciphertext and
-signatures. `gv`, `gv ui` and the Python package are built on this crate;
+signatures. `gv`, `gv ui`, `gv-web` and the Python package are built on this crate;
 there is no second client implementation.
 
 > **galata-vault has not been independently audited. Its formats may change

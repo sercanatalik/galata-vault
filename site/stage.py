@@ -40,6 +40,7 @@ TABLE: list[tuple[str | None, list[tuple[str, str]]]] = [
         ("Threat model", "docs/threat-model.md"),
         ("Architecture", "ARCHITECTURE.md"),
         ("The local UI", "docs/local-ui.md"),
+        ("The hosted UI", "docs/hosted-ui.md"),
         ("Running a server", "deploy/README.md"),
     ]),
     ("Specification", [
@@ -56,16 +57,8 @@ TABLE: list[tuple[str | None, list[tuple[str, str]]]] = [
     ]),
     ("Crates", [
         ("galata-vault, the SDK", "crates/galata-vault/README.md"),
-        ("galata_vault::cli", "crates/galata_vault::cli/README.md"),
-        ("galata_vault::server", "crates/galata_vault::server/README.md"),
-        ("galata_vault::mcp", "crates/galata_vault::mcp/README.md"),
         ("galata-vault on PyPI", "crates/gv-py/README.md"),
-        ("galata_vault::proto", "crates/galata_vault::proto/README.md"),
-        ("galata_vault::keys", "crates/galata_vault::keys/README.md"),
-        ("galata_vault::seal", "crates/galata_vault::seal/README.md"),
-        ("galata_vault::client", "crates/galata_vault::client/README.md"),
-        ("galata_vault::backend", "crates/galata_vault::backend/README.md"),
-        ("galata_vault::server_core", "crates/galata_vault::server_core/README.md"),
+        ("In an Apple container", "deploy/apple-container/README.md"),
     ]),
     ("Project", [
         ("Security policy", "SECURITY.md"),

@@ -47,15 +47,24 @@ Client side, bottom to top:
 - **`cli`**: the `gv` command and the `gv ui` local UI, as a
   library another binary can brand. Built on the SDK. Start at `src/cli.rs`
   and `src/context.rs`.
+- **`enroll`** (feature `cli`): the `gv-enroll v1` exchange, shared by
+  `gv enroll` and the hosted UI: the request, collect and done bodies, the
+  code derived from the host's public key, and sealing a grant to that key.
+  Start at `src/enroll.rs`.
 - **`browser`** (features `ui` or `web`): what the two browser UIs share:
   the page templates, their assets, and the request and response types.
   Start at `src/pages.rs`.
 - **`web`**: the hosted UI, which `crates/gv-web` turns into `gv-web`. The
   same pages behind `tailscale serve`: an identity allow-list, owner keys in
-  a passphrase-sealed file, a passphrase step-up, an activity log. It is a
+  a passphrase-sealed file per login (`data_dir/users/<sha256(login)>/`), a
+  passphrase step-up, an activity log, project creation with the recovery
+  kit handed over once, and enrolment of application hosts on a listener of
+  its own. It is a
   client that holds keys, so it sits at the top of the client column and is
   never part of a server build. Start at `src/mod.rs`, then `src/app.rs`
-  and `src/sealed.rs`.
+  (the one thread that owns every session and its keys), `src/sealed.rs`,
+  `src/stepup.rs` (what each critical operation is, as held by the
+  service), and `src/enroll.rs` and `src/apps.rs` for enrolment.
 - **`crates/gv-py`**: the Python package: a binding of the SDK, the bundled
   `gv`, and the private `_vectors` runner. Start at `src/lib.rs` and
   `python/galata_vault/__init__.py`.

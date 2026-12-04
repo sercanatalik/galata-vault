@@ -12,6 +12,8 @@ marker guarantees.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-04
+
 ### Security
 
 - **`rmcp` 3.12.1 (the MCP server), which no longer needs `chrono`.**
@@ -305,7 +307,8 @@ attestations on the GitHub release.
   other than your own, and what this build deliberately does not implement.
 - This changelog, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
-[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.1
 [0.6.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.0
 [0.5.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.5.1
 [0.5.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.5.0

@@ -79,6 +79,16 @@ marker guarantees.
   `gv-web`. Its pages render byte for byte as before, and its behaviour is
   unchanged.
 
+### Security
+
+- **`curve25519-dalek` 5.1.0 and `pin-project-lite` 0.2.19.** The first
+  fixes RUSTSEC-2026-0620, wrong scalar multiplication in the AVX-512
+  backend, for the copy `ed25519-dalek` uses; the second replaces a yanked
+  release. A 4.1.3 copy remains, required by `crypto_box` 0.9 and by age's
+  `x25519-dalek` 2, with no fixed 4.x release. It is ignored by name in
+  `deny.toml`: in 4.1.3 that backend is compiled only by a nightly
+  compiler, and the toolchain is pinned to a stable one.
+
 ## [0.5.1] - 2026-11-16
 
 ### Security
@@ -94,13 +104,6 @@ marker guarantees.
   constructs; and four crates that are unmaintained rather than vulnerable
   (`basic-toml`, build-time only, and three merged into `zbus` 6, which the
   Linux keychain backend has not reached).
-- **`curve25519-dalek` 5.1.0 and `pin-project-lite` 0.2.19.** The first
-  fixes RUSTSEC-2026-0620, wrong scalar multiplication in the AVX-512
-  backend, for the copy `ed25519-dalek` uses; the second replaces a yanked
-  release. A 4.1.3 copy remains, required by `crypto_box` 0.9 and by age's
-  `x25519-dalek` 2, with no fixed 4.x release. It is ignored by name in
-  `deny.toml`: in 4.1.3 that backend is compiled only by a nightly
-  compiler, and the toolchain is pinned to a stable one.
 
 ### Fixed
 

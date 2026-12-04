@@ -318,7 +318,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sealed = SealedStore::with_work_factor(dir.path(), 4);
         sealed.create("the right passphrase").unwrap();
-        let mut throttle = Throttle::load(dir.path(), Duration::from_millis(40));
+        // Long enough that a slow disk cannot use the wait up between the
+        // failure being written down and the wait being read back: at 40 ms
+        // a loaded CI runner did.
+        let unit = Duration::from_millis(500);
+        let mut throttle = Throttle::load(dir.path(), unit);
 
         let mut step = PassphraseStepUp {
             sealed: &sealed,
@@ -331,7 +335,7 @@ mod tests {
             step.verify("the right passphrase"),
             Err(Attempt::Wait(_))
         ));
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(unit + Duration::from_millis(100));
         step.verify("the right passphrase").unwrap();
         assert_eq!(throttle.failures(), 0);
         // Unlock uses the same counter.

@@ -69,6 +69,7 @@ longer uses.
 | `gv/v1/vault-id` | hashed input | owner_sign_pub(32) | SHA-256; its first 16 bytes are the vault id ([§5](#5)) |
 | `gv/v1/descriptor` | signing context | the descriptor (189 bytes) | The owner's signature over a generation descriptor ([records.md#1.2](records.md#1.2)) |
 | `gv/v1/bundle` | signing context | vault_id ‖ token_id ‖ scope(u8) ‖ generation(u32) ‖ SHA-256(sealed) | The owner's signature over a sealed bundle ([signatures.md#4](signatures.md#4)) |
+| `gv/v1/token` | signing context | vault_id ‖ token_id ‖ scope(u8) ‖ box_pub(32) | The owner's signature over a token's scope and box key ([signatures.md#4.1](signatures.md#4.1)) |
 | `gv/v1/record` | signing context | vault_id ‖ generation ‖ kind ‖ index ‖ version ‖ written_at ‖ tombstone ‖ SHA-256(value_ct) ‖ SHA-256(name_ct) | A writer key's signature over a record ([records.md#4](records.md#4)) |
 | `gv/v1/children` | signing context | vault_id ‖ version(u64) ‖ SHA-256(ct) | The owner's signature over the children record ([records.md#5](records.md#5)) |
 | `gv/v1/report` | signing context | token_id(16) ‖ ts(i64) | A token-auth signature reporting the token as leaked ([signatures.md#7](signatures.md#7)) |

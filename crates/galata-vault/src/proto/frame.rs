@@ -35,6 +35,9 @@ pub mod label {
     pub const DESCRIPTOR: &str = "gv/v1/descriptor";
     /// The owner's signature over a sealed bundle.
     pub const BUNDLE: &str = "gv/v1/bundle";
+    /// The owner's signature over a token's record: its scope and the key
+    /// its bundle is sealed to.
+    pub const TOKEN: &str = "gv/v1/token";
     /// A writer key's signature over a record.
     pub const RECORD: &str = "gv/v1/record";
     /// The owner's signature over the children record.
@@ -44,9 +47,9 @@ pub mod label {
     /// The first line of a request signing input (a text form, see `sig`).
     pub const SIG: &str = "gv/v1/sig";
 
-    pub const ALL: [&str; 15] = [
+    pub const ALL: [&str; 16] = [
         CHILD, OWNER_SIGN, OWNER_BOX, TOKEN_AUTH, TOKEN_BOX, NAME_INDEX, NAME_ENC, NAME_AAD,
-        VAULT_ID, DESCRIPTOR, BUNDLE, RECORD, CHILDREN, REPORT, SIG,
+        VAULT_ID, DESCRIPTOR, BUNDLE, TOKEN, RECORD, CHILDREN, REPORT, SIG,
     ];
 }
 

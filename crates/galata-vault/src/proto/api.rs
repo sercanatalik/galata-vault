@@ -245,6 +245,43 @@ impl SignedBundle {
     }
 }
 
+/// What the owner signs for a token's record:
+/// `frame("gv/v1/token", vault_id ‖ token_id ‖ scope(1) ‖ box_pub(32))`.
+///
+/// It is the owner's own statement of which key a token's bundle is sealed
+/// to and what the token may hold. The server stores it and returns it with
+/// the token list, and a rotating owner checks it before it reseals: without
+/// it the owner would seal the next generation's keys to whatever key and
+/// scope the server named.
+pub fn token_record_signing_input(
+    vault_id: &VaultId,
+    token_id: &TokenId,
+    scope_code: u8,
+    box_pub: &Key32,
+) -> Vec<u8> {
+    frame(
+        label::TOKEN,
+        &[&vault_id.0, &token_id.0, &[scope_code], &box_pub.0],
+    )
+}
+
+/// Check the owner's signature over a token's record.
+pub fn verify_token_record(
+    owner_sign_pub: &Key32,
+    vault_id: &VaultId,
+    token_id: &TokenId,
+    scope_code: u8,
+    box_pub: &Key32,
+    sig: &Sig64,
+) -> Result<(), IntegrityError> {
+    verify_ed25519(
+        owner_sign_pub,
+        &token_record_signing_input(vault_id, token_id, scope_code, box_pub),
+        sig,
+        "token record",
+    )
+}
+
 // ---------------------------------------------------------------- vaults
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,6 +502,9 @@ pub struct Formats {
     pub audit_row: u32,
     /// The `GV-Sig` version, `v=`.
     pub request_signature: u32,
+    /// The owner-signed token record: 1 when the server stores it and
+    /// returns it with the token list.
+    pub token_record: u32,
 }
 
 impl Formats {
@@ -476,6 +516,7 @@ impl Formats {
         children: crate::proto::children::CHILDREN_RECORD_VERSION,
         audit_row: crate::proto::audit::ROW_FORMAT as u32,
         request_signature: 1,
+        token_record: 1,
     };
 }
 
@@ -557,7 +598,8 @@ impl Limits {
     /// - per retained secret and config version: two hex name indexes, the
     ///   version and write time, a longest-name ciphertext, the record
     ///   signature and the JSON framing;
-    /// - a signed, resealed bundle and a revoke entry for every permitted token;
+    /// - a signed, resealed bundle, a token record and a revoke entry for
+    ///   every permitted token;
     /// - the signed descriptor, the signed owner bundle and a fixed margin.
     pub fn max_rotation_body(&self) -> usize {
         fn b64(n: u64) -> u64 {
@@ -573,8 +615,9 @@ impl Limits {
         // {"old_name_hmac":"","version":,"name_hmac":"","name_ct":"","value_ct":"","written_at":,"sig":""},
         // is 97 bytes; the rest covers per-item base64 rounding.
         const VERSION_FRAME: u64 = 104;
-        // {"token_id":"","bundle":{"sealed":"","sig":""}},
-        const TOKEN_FRAME: u64 = 56;
+        // {"token_id":"","bundle":{"sealed":"","sig":""},"record_sig":""},
+        // with the record's own signature counted below.
+        const TOKEN_FRAME: u64 = 72;
         const MARGIN: u64 = 4096;
 
         let versions = u64::from(self.max_names) * u64::from(self.max_versions)
@@ -582,7 +625,7 @@ impl Limits {
         let tokens = u64::from(self.max_tokens);
         let total = b64(self.max_vault_bytes)
             + versions * (2 * INDEX_HEX + 2 * DIGITS + b64(NAME_CT) + SIG + VERSION_FRAME)
-            + tokens * (TOKEN_HEX + b64(BUNDLE) + SIG + TOKEN_FRAME)
+            + tokens * (TOKEN_HEX + b64(BUNDLE) + 2 * SIG + TOKEN_FRAME)
             + tokens * (TOKEN_HEX + 3)
             + b64(DESCRIPTOR)
             + SIG
@@ -605,6 +648,12 @@ pub struct TokenSummary {
     /// Needed by a rotating owner to reseal this token's bundle.
     pub box_pub: Key32,
     pub allow_list: Option<Vec<NameHmac>>,
+    /// The owner's signature over this token's scope and `box_pub`
+    /// ([`token_record_signing_input`]). Absent for a token registered
+    /// before records existed; a rotating owner does not take the server's
+    /// word for such a token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_sig: Option<Sig64>,
 }
 
 impl TokenSummary {
@@ -623,7 +672,13 @@ impl TokenSummary {
             expires_at,
             box_pub,
             allow_list,
+            record_sig: None,
         }
+    }
+
+    pub fn with_record(mut self, record_sig: Option<Sig64>) -> TokenSummary {
+        self.record_sig = record_sig;
+        self
     }
 }
 
@@ -793,11 +848,25 @@ impl RotatedVersion {
 pub struct ResealedBundle {
     pub token_id: TokenId,
     pub bundle: SignedBundle,
+    /// A record for a token that had none, signed by the owner in this
+    /// rotation. The server checks it against the token's stored scope and
+    /// box key and keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_sig: Option<Sig64>,
 }
 
 impl ResealedBundle {
     pub fn new(token_id: TokenId, bundle: SignedBundle) -> ResealedBundle {
-        ResealedBundle { token_id, bundle }
+        ResealedBundle {
+            token_id,
+            bundle,
+            record_sig: None,
+        }
+    }
+
+    pub fn with_record(mut self, record_sig: Option<Sig64>) -> ResealedBundle {
+        self.record_sig = record_sig;
+        self
     }
 }
 
@@ -859,6 +928,12 @@ pub struct RegisterTokenRequest {
     pub allow_list: Option<Vec<NameHmac>>,
     pub generation: u32,
     pub bundle: SignedBundle,
+    /// The owner's signature over the token's scope and `box_pub`
+    /// ([`token_record_signing_input`]). A client that knows records always
+    /// sends one; a server accepts its absence only for clients that
+    /// predate them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_sig: Option<Sig64>,
 }
 
 impl RegisterTokenRequest {
@@ -882,7 +957,13 @@ impl RegisterTokenRequest {
             allow_list,
             generation,
             bundle,
+            record_sig: None,
         }
+    }
+
+    pub fn with_record(mut self, record_sig: Sig64) -> RegisterTokenRequest {
+        self.record_sig = Some(record_sig);
+        self
     }
 }
 
@@ -1522,6 +1603,7 @@ mod tests {
                 .map(|_| ResealedBundle {
                     token_id: TokenId([0xaa; 16]),
                     bundle: bundle(),
+                    record_sig: Some(Sig64([0x44; 64])),
                 })
                 .collect(),
             revoke: vec![TokenId([0xbb; 16]); limits.max_tokens as usize],

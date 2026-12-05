@@ -2,7 +2,9 @@
 //! itself.
 
 use crate::backend::NewToken;
-use crate::proto::api::{ErrorCode, RegisterTokenRequest, RegisterTokenResponse, Scope, TokenSelf};
+use crate::proto::api::{
+    ErrorCode, RegisterTokenRequest, RegisterTokenResponse, Scope, TokenSelf, verify_token_record,
+};
 use crate::proto::audit::AuditAction;
 
 use crate::server_core::auth::{Caller, Need, Principal, json};
@@ -50,6 +52,23 @@ pub(crate) fn register(
         core.refuse(caller, AuditAction::TokenMint, None);
         return Err(e.into());
     }
+    // So must the record, when the client sends one: the owner's statement
+    // of this token's scope and box key, which a later rotation relies on.
+    // A client that predates records sends none, and its token is listed
+    // without one.
+    if let Some(sig) = &r.record_sig
+        && let Err(e) = verify_token_record(
+            &caller.vault.owner_sign_pub,
+            &caller.vault.vault_id,
+            &r.token_id,
+            r.scope.code(),
+            &r.box_pub,
+            sig,
+        )
+    {
+        core.refuse(caller, AuditAction::TokenMint, None);
+        return Err(e.into());
+    }
     let now = core.now();
     let token = NewToken {
         token_id: r.token_id,
@@ -60,6 +79,7 @@ pub(crate) fn register(
         bundle: r.bundle,
         generation: r.generation,
         allow_list: r.allow_list,
+        record_sig: r.record_sig,
     };
     let limits = core.policy().limits;
     let row = core

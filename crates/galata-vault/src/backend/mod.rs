@@ -92,6 +92,8 @@ pub struct TokenRow {
     pub bundle: SignedBundle,
     pub generation: u32,
     pub allow_list: Option<Vec<NameHmac>>,
+    /// The owner's signature over the scope and `box_pub`, if it gave one.
+    pub record_sig: Option<Sig64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +106,7 @@ pub struct NewToken {
     pub bundle: SignedBundle,
     pub generation: u32,
     pub allow_list: Option<Vec<NameHmac>>,
+    pub record_sig: Option<Sig64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

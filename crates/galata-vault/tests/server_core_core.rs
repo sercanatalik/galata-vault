@@ -158,16 +158,22 @@ fn create(core: &Core) -> Node {
 }
 
 fn registration(v: &Node, t: &TokenKeys, scope: Scope) -> Vec<u8> {
-    serde_json::to_vec(&RegisterTokenRequest::new(
-        t.id(),
-        t.auth_pub(),
-        t.box_pub(),
-        scope,
-        0,
-        None,
-        1,
-        seal_for_scope(&v.owner, &t.box_pub(), &t.id(), scope, &v.full).unwrap(),
-    ))
+    serde_json::to_vec(
+        &RegisterTokenRequest::new(
+            t.id(),
+            t.auth_pub(),
+            t.box_pub(),
+            scope,
+            0,
+            None,
+            1,
+            seal_for_scope(&v.owner, &t.box_pub(), &t.id(), scope, &v.full).unwrap(),
+        )
+        .with_record(
+            v.owner
+                .sign_token_record(&t.id(), scope.code(), &t.box_pub()),
+        ),
+    )
     .unwrap()
 }
 

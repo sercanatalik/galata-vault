@@ -161,7 +161,17 @@ pub fn dispatch(ctx: &mut Context, env: Option<&str>, command: Command) -> anyho
         Command::Token(TokenCommand::Report { file, server }) => {
             tokens::report(ctx, file.as_deref(), server.as_deref())
         }
-        Command::Rotate => tokens::rotate(ctx, env),
+        Command::Rotate {
+            revoke_unsigned,
+            trust_unsigned,
+        } => {
+            let unsigned = match (revoke_unsigned, trust_unsigned) {
+                (true, _) => crate::owner::Unsigned::Revoke,
+                (_, true) => crate::owner::Unsigned::Trust,
+                _ => crate::owner::Unsigned::Refuse,
+            };
+            tokens::rotate(ctx, env, unsigned)
+        }
         Command::Rekey {
             path,
             kit,

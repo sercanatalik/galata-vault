@@ -14,12 +14,13 @@ use galata_vault::backend::{JournalOp, JournalRecord, SqliteStore, Store, StoreC
 use galata_vault::keys::{FullBundle, TokenKeys};
 use galata_vault::proto::api::{
     DescriptorList, ReportTokenRequest, RevokeResponse, RotationRequest, Scope, SecretVersion,
+    VaultStatus,
 };
 use galata_vault::proto::audit::AuditAction;
 use galata_vault::proto::descriptor::Descriptor;
 use galata_vault::proto::ids::{Hash32, Sig64, TokenId};
 use galata_vault::proto::record::RecordKind;
-use galata_vault::seal::{Writer, build_rotation, open_secret};
+use galata_vault::seal::{Unsigned, Writer, build_rotation_with, open_secret};
 use galata_vault::server::journal::{FileJournal, Journal};
 use galata_vault::server::replay_journal;
 
@@ -302,7 +303,7 @@ async fn a_rotation_is_verified_before_anything_changes() {
     h.mint(&v, Scope::Meta).await;
     let status = h.status(&v.owner).await;
     let build = || {
-        build_rotation(
+        build_rotation_with(
             &v.owner,
             &status,
             &v.descriptor,
@@ -310,6 +311,7 @@ async fn a_rotation_is_verified_before_anything_changes() {
             &h.versions(&v, RecordKind::Secret),
             &h.versions(&v, RecordKind::Config),
             &[],
+            Unsigned::Refuse,
             h.now(),
         )
         .unwrap()
@@ -346,6 +348,133 @@ async fn a_rotation_is_verified_before_anything_changes() {
     }
     assert_eq!(h.status(&v.owner).await.generation, 1, "nothing changed");
     assert!(journal_of(&h).is_empty());
+}
+
+/// The owner's record of a token's scope and box key is checked when it is
+/// registered, served back with the token list, and is what a rotation
+/// relies on: a token that has none is given one only by the owner, and only
+/// for the scope and key the server holds.
+#[tokio::test]
+async fn token_records_are_checked_kept_and_served_to_the_owner() {
+    let h = Harness::new();
+    let v = h.create_vault().await;
+    h.write(&v, "K", b"v", Pre::Create).await;
+
+    // A record for another scope, another key, or signed by another owner
+    // is refused at registration, and nothing is registered.
+    let t = TokenKeys::generate(v.id());
+    let other = TokenKeys::generate(v.id());
+    let stranger = galata_vault::keys::NodeKey::generate().owner();
+    for bad in [
+        v.owner
+            .sign_token_record(&t.id(), Scope::Admin.code(), &t.box_pub()),
+        v.owner
+            .sign_token_record(&t.id(), Scope::Read.code(), &other.box_pub()),
+        v.owner
+            .sign_token_record(&other.id(), Scope::Read.code(), &t.box_pub()),
+        stranger.sign_token_record(&t.id(), Scope::Read.code(), &t.box_pub()),
+    ] {
+        let mut request = Harness::registration(&v, &t, Scope::Read, 0);
+        request.record_sig = Some(bad);
+        let r = h.register(&v.owner, &request).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::UNPROCESSABLE_ENTITY, "bad_signature")
+        );
+    }
+    assert_eq!(h.status(&v.owner).await.tokens.unwrap().len(), 0);
+
+    // A token registered with its record is listed with it; one from a
+    // client that predates records is accepted and listed without.
+    let signed = h.mint(&v, Scope::Read).await;
+    let old = TokenKeys::generate(v.id());
+    let mut request = Harness::registration(&v, &old, Scope::Meta, 0);
+    request.record_sig = None;
+    let r = h.register(&v.owner, &request).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let listed = |status: &VaultStatus, t: &TokenKeys| {
+        status
+            .tokens
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|e| e.token_id == t.id())
+            .unwrap()
+            .clone()
+    };
+    let status = h.status(&v.owner).await;
+    let entry = listed(&status, &signed);
+    v.owner
+        .verify_token_record(
+            &entry.token_id,
+            Scope::Read.code(),
+            &entry.box_pub,
+            &entry.record_sig.unwrap(),
+        )
+        .unwrap();
+    assert_eq!(listed(&status, &old).record_sig, None);
+
+    // The owner will not rotate past the unsigned token unasked.
+    let build = |unsigned| {
+        build_rotation_with(
+            &v.owner,
+            &status,
+            &v.descriptor,
+            &v.full,
+            &h.versions(&v, RecordKind::Secret),
+            &h.versions(&v, RecordKind::Config),
+            &[],
+            unsigned,
+            h.now(),
+        )
+    };
+    assert!(build(Unsigned::Refuse).is_err());
+    let submit = |request: RotationRequest| {
+        h.send(h.signed(
+            &v.owner,
+            "POST",
+            "/v1/vault/rotations",
+            serde_json::to_vec(&request).unwrap(),
+        ))
+    };
+    // A record in a rotation that is not for the scope and key the server
+    // holds is refused, and nothing changes.
+    let adopting = build(Unsigned::Trust).unwrap().request;
+    let mut wrong = adopting.clone();
+    let slot = wrong
+        .tokens
+        .iter_mut()
+        .find(|t| t.token_id == old.id())
+        .unwrap();
+    slot.record_sig = Some(v.owner.sign_token_record(
+        &old.id(),
+        Scope::Admin.code(),
+        &old.box_pub(),
+    ));
+    let r = submit(wrong).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "bad_signature")
+    );
+    assert_eq!(h.status(&v.owner).await.generation, 1);
+
+    // Trusted once, it is signed from then on, and the other record stays.
+    let r = submit(adopting).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let status = h.status(&v.owner).await;
+    assert_eq!(status.generation, 2);
+    let entry = listed(&status, &old);
+    v.owner
+        .verify_token_record(
+            &entry.token_id,
+            Scope::Meta.code(),
+            &entry.box_pub,
+            &entry.record_sig.unwrap(),
+        )
+        .unwrap();
+    assert!(listed(&status, &signed).record_sig.is_some());
+    // And the capabilities say the server keeps them.
+    assert_eq!(h.capabilities().await.formats.unwrap().token_record, 1);
 }
 
 #[tokio::test]

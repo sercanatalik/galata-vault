@@ -16,7 +16,7 @@ use crate::backend::{Ctx, StoreError};
 use crate::proto::api::{
     AGE_HEADER, DeleteVaultResponse, ErrorCode, OWNER_SCOPE_CODE, OWNER_TOKEN_ID,
     ReportTokenRequest, RevokeResponse, RotatedVersion, RotationRequest, RotationResponse,
-    report_signing_input,
+    report_signing_input, verify_token_record,
 };
 use crate::proto::audit::{Actor, AuditAction};
 use crate::proto::descriptor::Descriptor;
@@ -149,14 +149,14 @@ pub(crate) fn rotate(core: &Core, caller: &Caller, body: &[u8]) -> Result<CoreRe
         next.generation,
     )?;
     let pk = vault.pk;
-    let scopes: HashMap<TokenId, _> = core
+    let stored: HashMap<TokenId, _> = core
         .store()
         .tokens(pk)?
         .into_iter()
-        .map(|t| (t.token_id, t.scope))
+        .map(|t| (t.token_id, (t.scope, t.box_pub)))
         .collect();
     for t in &request.tokens {
-        let scope = scopes.get(&t.token_id).ok_or_else(|| {
+        let (scope, box_pub) = stored.get(&t.token_id).ok_or_else(|| {
             CoreError::from(StoreError::IncompleteRotation(
                 "a resealed bundle names a token not in this vault",
             ))
@@ -168,6 +168,18 @@ pub(crate) fn rotate(core: &Core, caller: &Caller, body: &[u8]) -> Result<CoreRe
             scope.code(),
             next.generation,
         )?;
+        // A record the owner signs in this rotation, for a token that had
+        // none, must be for the scope and box key this server holds.
+        if let Some(sig) = &t.record_sig {
+            verify_token_record(
+                &vault.owner_sign_pub,
+                &vault.vault_id,
+                &t.token_id,
+                scope.code(),
+                box_pub,
+                sig,
+            )?;
+        }
     }
 
     let ctx = caller.ctx(core.now());

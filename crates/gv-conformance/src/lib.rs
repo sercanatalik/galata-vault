@@ -985,6 +985,62 @@ fn c16_rotation(cx: &Ctx<'_>) -> Step<String> {
     }
 }
 
+fn c18_token_records(cx: &Ctx<'_>) -> Step<String> {
+    let caps = cx
+        .api
+        .capabilities()
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    if !caps
+        .and_then(|c| c.formats)
+        .is_some_and(|f| f.token_record >= 1)
+    {
+        return fail("the capabilities do not advertise formats.token_record");
+    }
+    let v = cx.vault()?;
+    let owner = v.owner();
+    let minted = [
+        (Scope::Read, cx.mint(&v, Scope::Read)?),
+        (Scope::Meta, cx.mint(&v, Scope::Meta)?),
+    ];
+    // The owner's record of each token's scope and box key comes back with
+    // the token list, and still does after a rotation.
+    let check = |when: &str| -> Step<()> {
+        let status = cx
+            .api
+            .status(Auth::Owner(&owner))
+            .map_err(|e| Verdict::Fail(e.to_string()))?
+            .value;
+        let tokens = status.tokens.ok_or(Verdict::Fail(
+            "the owner was not sent the token list".into(),
+        ))?;
+        for (scope, t) in &minted {
+            let entry = tokens
+                .iter()
+                .find(|e| e.token_id == t.id())
+                .ok_or(Verdict::Fail(format!(
+                    "{when}: a minted token is not listed"
+                )))?;
+            let sig = entry.record_sig.as_ref().ok_or(Verdict::Fail(format!(
+                "{when}: the {scope} token is listed without its record"
+            )))?;
+            owner
+                .verify_token_record(&entry.token_id, scope.code(), &entry.box_pub, sig)
+                .map_err(|_| {
+                    Verdict::Fail(format!(
+                        "{when}: the {scope} token's record does not verify for the listed scope and box key"
+                    ))
+                })?;
+        }
+        Ok(())
+    };
+    check("after minting")?;
+    v.raw
+        .rotate(&[])
+        .map_err(|e| Verdict::Fail(format!("rotating: {e}")))?;
+    check("after a rotation")?;
+    Ok("each token's owner-signed record is returned with the token list, before and after a rotation".into())
+}
+
 fn c17_children(cx: &Ctx<'_>) -> Step<String> {
     let v = cx.vault()?;
     let read = cx.mint(&v, Scope::Read)?;
@@ -1123,6 +1179,12 @@ pub fn cases() -> Vec<Case> {
             anchor: "records.md#5",
             title: "the children record is owner-only",
             run: c17_children,
+        },
+        Case {
+            id: "C18",
+            anchor: "signatures.md#4.1",
+            title: "token records are kept and returned",
+            run: c18_token_records,
         },
     ]
 }

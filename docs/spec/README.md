@@ -368,6 +368,7 @@ against this specification as a black box.
 | C15 | http-api.md#4.1 | A credential in the query string is refused with 400 `credential_in_query` (HTTP only) |
 | C16 | protocol.md#8 | A rotation that revokes a token: the new generation verifies, the revoked token is refused |
 | C17 | records.md#5 | The children record is owner-only |
+| C18 | signatures.md#4.1 | Token records are kept and returned: each token's owner-signed record comes back with the token list, before and after a rotation |
 
 The embedded target has no HTTP layer, so it reports C11 and C15 as `skip`,
 not applicable; every other case runs on both targets.

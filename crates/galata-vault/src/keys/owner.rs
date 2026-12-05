@@ -2,11 +2,15 @@
 //! and the children record; X25519 for opening the owner bundle, sealed child
 //! keys and the children record.
 
-use crate::proto::api::{OWNER_SCOPE_CODE, OWNER_TOKEN_ID, bundle_signing_input};
+use crate::proto::api::{
+    OWNER_SCOPE_CODE, OWNER_TOKEN_ID, bundle_signing_input, token_record_signing_input,
+    verify_token_record,
+};
 use crate::proto::children::{ChildrenBlob, ChildrenRecord, children_signing_input};
 use crate::proto::descriptor::{Descriptor, SignedDescriptor};
 use crate::proto::frame::label;
 use crate::proto::ids::{B64, Key32, Sig64, TokenId, VaultId};
+use crate::proto::integrity::IntegrityError;
 use crate::proto::sig::{SigActor, SigParams, SignedRequest, signing_input};
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
@@ -104,6 +108,34 @@ impl OwnerKeys {
             generation,
             sealed,
         ))
+    }
+
+    /// Sign a token's record: its scope and the key its bundle is sealed to.
+    pub fn sign_token_record(&self, token_id: &TokenId, scope_code: u8, box_pub: &Key32) -> Sig64 {
+        self.sign(&token_record_signing_input(
+            &self.vault_id,
+            token_id,
+            scope_code,
+            box_pub,
+        ))
+    }
+
+    /// Check a token record this owner is said to have signed.
+    pub fn verify_token_record(
+        &self,
+        token_id: &TokenId,
+        scope_code: u8,
+        box_pub: &Key32,
+        sig: &Sig64,
+    ) -> Result<(), IntegrityError> {
+        verify_token_record(
+            &self.sign_pub(),
+            &self.vault_id,
+            token_id,
+            scope_code,
+            box_pub,
+            sig,
+        )
     }
 
     /// Open this vault's owner bundle for `generation`: the signature first,

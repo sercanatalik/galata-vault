@@ -256,6 +256,10 @@ impl Fixture {
             None,
             v.full.generation,
             seal_for_scope(&v.owner, &t.box_pub(), &t.id(), bundle_scope, &v.full).unwrap(),
+        )
+        .with_record(
+            v.owner
+                .sign_token_record(&t.id(), scope.code(), &t.box_pub()),
         );
         let (status, _) = self.signed(
             &v.owner,

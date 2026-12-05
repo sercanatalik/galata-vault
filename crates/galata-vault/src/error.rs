@@ -740,6 +740,9 @@ fn seal_class(e: &SealError) -> Class {
         SealError::KindMismatch { .. } => {
             Class::Integrity(IntegrityFailure::BindingMismatch("record kind"))
         }
+        SealError::ForgedTokenRecord(_) => {
+            Class::Integrity(IntegrityFailure::BadSignature("token record"))
+        }
         SealError::StaleGeneration { .. } => Class::Stale,
         SealError::UnsupportedByClient(_) => Class::Unsupported,
         _ => Class::Other,

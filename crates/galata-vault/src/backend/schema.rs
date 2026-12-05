@@ -14,10 +14,14 @@ use crate::backend::StoreError;
 
 /// The first schema version.
 const FIRST: i64 = 1;
+/// Tokens gain `record_sig`: the owner's signature over a token's scope and
+/// box key. NULL for a token registered before it existed.
+const TOKEN_RECORDS: i64 = 2;
 
-const MIGRATIONS: &[(i64, &str)] = &[(
-    FIRST,
-    r#"
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        FIRST,
+        r#"
 CREATE TABLE vaults (
     pk               INTEGER PRIMARY KEY,
     vault_id         BLOB    NOT NULL UNIQUE,
@@ -142,7 +146,12 @@ CREATE TABLE spent (
 );
 CREATE INDEX spent_expiry ON spent (expires_at);
 "#,
-)];
+    ),
+    (
+        TOKEN_RECORDS,
+        "ALTER TABLE tokens ADD COLUMN record_sig BLOB;",
+    ),
+];
 
 pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(

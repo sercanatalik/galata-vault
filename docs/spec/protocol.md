@@ -68,14 +68,22 @@ the id is the hash of the owner's signing key. Conformance: the
 2. It seals the bundle of the scope's kind (records.md#2.2) to the token's
    `token_box` public key and signs it for this vault, token id, scope and
    the current generation (records.md#2.4).
-3. It sends `POST /v1/tokens`, owner-signed, with the token id, both public
-   keys, the scope, the TTL, an optional allow-list, the generation and the
-   signed bundle.
-4. It shows the `gvt1_` string once.
+3. It signs the token's record: its scope and its `token_box` public key
+   (signatures.md#4.1).
+4. It sends `POST /v1/tokens`, owner-signed, with the token id, both public
+   keys, the scope, the TTL, an optional allow-list, the generation, the
+   signed bundle and the record.
+5. It shows the `gvt1_` string once.
+
+A client MUST NOT mint against a server whose capabilities do not advertise
+`token_record` (http-api.md#6): the record would be lost, and the token
+could not be checked at the next rotation.
 
 The server MUST refuse a registration not signed by the owner (`forbidden`
 for a token), a bundle whose owner signature does not verify for this token,
-scope and generation (`bad_signature`), a generation that is not current
+scope and generation (`bad_signature`), a record whose owner signature does
+not verify for this token, scope and box key (`bad_signature`), a generation
+that is not current
 (`stale_generation`), an allow-list on any scope but `read`
 (`invalid_request`), and a TTL above the scope's maximum (`ttl_too_long`). A
 TTL of 0 takes the scope's default. Defaults and maximums:
@@ -217,15 +225,26 @@ batch. It is the only way to cut off a revoked holder's copies of the keys.
 2. Before building anything, it MUST refuse with `unsupported_by_client` if
    any surviving token has a scope the client does not know: it cannot
    reseal that token's bundle correctly (http-api.md#7).
-3. It generates the next generation's keys and a descriptor linked to the
+3. It checks every surviving token's record (signatures.md#4.1) against
+   the scope and box key the token list names, with its own signing key. The
+   list is the server's: a bundle sealed to a key or for a scope the owner
+   did not sign for would hand the server the new generation. A record that
+   does not verify MUST stop the rotation (`bad_signature`), with nothing
+   sent. A token with no record cannot be checked, and one whose record was
+   left out looks the same, so the client MUST refuse to reseal it unless
+   the owner explicitly chooses, for this rotation, to revoke every such
+   token in the batch, or to accept the list's entry for it once. In the
+   second case the owner signs a record for the entry as listed and sends it
+   with the token's resealed bundle, so that the entry cannot change later.
+4. It generates the next generation's keys and a descriptor linked to the
    current one (records.md#1.3), signed by the owner.
-4. It verifies every retained version against the current descriptor (a
+5. It verifies every retained version against the current descriptor (a
    forged record is refused, not re-signed), decrypts it, re-encrypts it to
    the new keys and re-signs it with the new writer key, keeping its version
    number and write time; tombstones stay tombstones.
-5. It seals and signs a new owner bundle, and a new bundle of the right kind
+6. It seals and signs a new owner bundle, and a new bundle of the right kind
    for every surviving token, for the new generation.
-6. It sends `POST /v1/vault/rotations` with the generation and revision the
+7. It sends `POST /v1/vault/rotations` with the generation and revision the
    batch was built from, the descriptor, the owner bundle, every rotated
    secret and config version, every resealed bundle, and the tokens to revoke
    in the same step.
@@ -234,8 +253,10 @@ The server checks: owner-only; every value is age v1; the generation and
 revision are current (409 `conflict`: the vault changed, rebuild); the
 descriptor verifies and follows the current one (`key_mismatch`); every
 record verifies under the new writer key for its kind; every bundle is
-owner-signed for the new generation and, for a token, its stored scope; and
-the batch is complete (`incomplete_rotation`): every retained version exactly
+owner-signed for the new generation and, for a token, its stored scope; a
+record sent with a resealed bundle is owner-signed for the token's stored
+scope and box key, and is then stored (a rotation never clears a record);
+and the batch is complete (`incomplete_rotation`): every retained version exactly
 once with its write time and tombstone flag, every revoked token in the
 vault, and exactly one resealed bundle for every surviving token. It then
 applies the batch in one transaction, journaled (http-api.md#2). A server's

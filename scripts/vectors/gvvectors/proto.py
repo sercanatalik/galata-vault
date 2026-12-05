@@ -150,6 +150,10 @@ def bundle_input(vault_id: bytes, token_id: bytes, scope_code: int, generation: 
     return frame("gv/v1/bundle", vault_id, token_id, bytes([scope_code]), u32(generation), sha256(sealed))
 
 
+def token_record_input(vault_id: bytes, token_id: bytes, scope_code: int, box_pub: bytes) -> bytes:
+    return frame("gv/v1/token", vault_id, token_id, bytes([scope_code]), box_pub)
+
+
 def envelope(kind: str, vault_id: bytes, generation: int, version: int, written_at: int,
              name: bytes, body: bytes, fmt: str | None = None, env_version: int = ENVELOPE_VERSION,
              kind_code: int | None = None, format_code: int | None = None) -> bytes:

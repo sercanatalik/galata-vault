@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::keys::TokenKeys;
-use crate::owner::{Owner, RekeyOutcome, RetiresAllTokens};
+use crate::owner::{Owner, RekeyOutcome, RetiresAllTokens, Unsigned};
 use crate::proto::codec::FormatError;
 use crate::proto::ids::TokenId;
 use crate::proto::path::EnvPath;
@@ -79,8 +79,11 @@ pub fn ls(ctx: &mut Context, env: Option<&str>) -> anyhow::Result<()> {
         let only = t
             .only
             .map_or(String::new(), |l| format!("  only {}", l.join(",")));
+        // Said only where it matters: a token the owner signed no record
+        // for stops the next rotation.
+        let unsigned = if t.signed { "" } else { "  unsigned" };
         ctx.out_line(&format!(
-            "{}  {:<6}  created {}  expires {}{only}",
+            "{}  {:<6}  created {}  expires {}{only}{unsigned}",
             t.id,
             t.scope.to_string(),
             fmt_time(t.created_at),
@@ -142,14 +145,38 @@ pub fn revoke(ctx: &mut Context, env: Option<&str>, id: &str, rotate: bool) -> a
     Ok(())
 }
 
-pub fn rotate(ctx: &mut Context, env: Option<&str>) -> anyhow::Result<()> {
+pub fn rotate(ctx: &mut Context, env: Option<&str>, unsigned: Unsigned) -> anyhow::Result<()> {
     let mut target = Target::select(ctx, env)?;
     target.owner_only("rotating a vault")?;
     let vault = target.open_owner()?;
-    let generation = vault.rotate()?;
+    let rotated = vault.rotate_with(unsigned)?;
     let label = vault.label().to_owned();
     target.done_owner(vault)?;
-    ctx.say(&format!("rotated {label} to generation {generation}"));
+    ctx.say(&format!(
+        "rotated {label} to generation {}",
+        rotated.generation
+    ));
+    let list = |ids: &[TokenId]| {
+        ids.iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !rotated.dropped.is_empty() {
+        ctx.say(&format!(
+            "revoked {} token(s) that had no owner-signed record: {}",
+            rotated.dropped.len(),
+            list(&rotated.dropped)
+        ));
+    }
+    if !rotated.adopted.is_empty() {
+        ctx.say(&format!(
+            "kept {} token(s) on the server's word for their scope and key, and signed a record \
+             for each: {}",
+            rotated.adopted.len(),
+            list(&rotated.adopted)
+        ));
+    }
     Ok(())
 }
 

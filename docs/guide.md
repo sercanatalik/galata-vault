@@ -177,6 +177,27 @@ the old one. After that, the old keys open and sign nothing that is stored,
 including values written later. Change any secret you believe was actually
 read.
 
+**A rotation seals only to keys the owner signed for.** When a token is
+minted, the owner signs a record of its scope and of the key its bundle is
+sealed to, and the server keeps it. At a rotation the owner checks every
+surviving token against its record before resealing anything: a server that
+changed a token's key or scope is refused, and nothing is sent. Tokens minted
+before 0.6.2 have no record (`gv token ls` marks them `unsigned`), and stop a
+rotation until you say what becomes of them:
+
+```sh
+gv rotate --revoke-unsigned   # revoke them in the rotation; mint new ones
+gv rotate --trust-unsigned    # keep them, on the server's word, this once
+```
+
+`--revoke-unsigned` is the safe answer and the right one whenever you do not
+run the server yourself. `--trust-unsigned` accepts the server's entry for
+each such token as it stands and signs a record for it, so it cannot be
+changed afterwards; if the server had already changed it, or the entry is
+one the server made up, that rotation gives the server the new keys. Compare
+the list with the tokens you know you minted before you use it. Either way, every token is signed from then
+on. Minting needs a server of 0.6.2 or later, which is what keeps the record.
+
 Tokens are checksummed (`gvt1_…`, 92 characters after the prefix, carrying
 the vault id), so a mistyped token is rejected before it reaches the server.
 Whoever holds a leaked token can revoke it without ever sending it:

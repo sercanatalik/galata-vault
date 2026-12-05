@@ -269,7 +269,7 @@ fn vault_row(r: &Row<'_>) -> rusqlite::Result<VaultRow> {
 }
 
 const TOKEN_COLS: &str = "token_id, vault_pk, auth_pub, box_pub, scope, created_at, expires_at, \
-                          bundle, bundle_sig, generation, allow_list";
+                          bundle, bundle_sig, generation, allow_list, record_sig";
 
 fn token_row(r: &Row<'_>) -> rusqlite::Result<TokenRow> {
     let scope: String = r.get(4)?;
@@ -288,6 +288,10 @@ fn token_row(r: &Row<'_>) -> rusqlite::Result<TokenRow> {
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(|_| conversion(10))?,
+        record_sig: r
+            .get::<_, Option<Vec<u8>>>(11)?
+            .map(|b| b.try_into().map(Sig64).map_err(|_| conversion(11)))
+            .transpose()?,
     })
 }
 
@@ -810,14 +814,18 @@ fn rotate(
     let revoked = delete_tokens(tx, pk, &r.revoke)?;
     for t in &r.tokens {
         tx.execute(
-            "UPDATE tokens SET bundle = ?1, bundle_sig = ?2, generation = ?3
+            // A record given in the rotation is kept; one already stored is
+            // never cleared by a rotation that does not carry it.
+            "UPDATE tokens SET bundle = ?1, bundle_sig = ?2, generation = ?3,
+                               record_sig = COALESCE(?6, record_sig)
              WHERE vault_pk = ?4 AND token_id = ?5",
             params![
                 &t.bundle.sealed.0,
                 &t.bundle.sig.0[..],
                 generation,
                 pk,
-                &t.token_id.0[..]
+                &t.token_id.0[..],
+                t.record_sig.as_ref().map(|s| &s.0[..]),
             ],
         )?;
     }
@@ -1003,8 +1011,9 @@ impl Store for SqliteStore {
                 .map(|l| serde_json::to_string(l).expect("hex ids serialize"));
             tx.execute(
                 "INSERT INTO tokens (token_id, vault_pk, auth_pub, box_pub, scope, created_at,
-                                     expires_at, bundle, bundle_sig, generation, allow_list)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                     expires_at, bundle, bundle_sig, generation, allow_list,
+                                     record_sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     &t.token_id.0[..],
                     pk,
@@ -1017,6 +1026,7 @@ impl Store for SqliteStore {
                     &t.bundle.sig.0[..],
                     t.generation,
                     allow,
+                    t.record_sig.as_ref().map(|s| &s.0[..]),
                 ],
             )?;
             bump_revision(tx, pk)?;

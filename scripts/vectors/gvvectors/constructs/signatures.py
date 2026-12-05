@@ -77,6 +77,15 @@ def build(f):
          {"owner_node_key": owner.node.hex(), "token_id": bytes(16).hex(), "scope_code": 0, "generation": 1,
           "sealed": sealed.hex()},
          proto.bundle_input(owner.vault_id, bytes(16), 0, 1, sealed), owner)
+    box_pub = x_pub(seed("token box secret"))
+    sign("token_record", "signatures.md#4.1", "the owner signs a read token's scope and box key",
+         {"owner_node_key": owner.node.hex(), "token_id": (b"\xab" * 16).hex(), "scope_code": 3,
+          "box_pub": box_pub.hex()},
+         proto.token_record_input(owner.vault_id, b"\xab" * 16, 3, box_pub), owner)
+    sign("token_record", "signatures.md#4.1", "the same token and key as an admin token: another signature",
+         {"owner_node_key": owner.node.hex(), "token_id": (b"\xab" * 16).hex(), "scope_code": 4,
+          "box_pub": box_pub.hex()},
+         proto.token_record_input(owner.vault_id, b"\xab" * 16, 4, box_pub), owner)
     ct = seed("children ct") * 3
     sign("children", "signatures.md#6", "the owner signs the children record at version 2",
          {"owner_node_key": owner.node.hex(), "version": 2, "ct": ct.hex()},

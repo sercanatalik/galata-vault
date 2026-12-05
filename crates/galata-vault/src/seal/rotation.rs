@@ -10,7 +10,10 @@
 //!    laundered into the new generation), then re-encrypted and re-signed
 //!    with its original version and write time;
 //! 3. owner-signed bundles for the owner and every surviving token, each
-//!    getting exactly what its scope allows;
+//!    getting exactly what its scope allows, **sealed only to a box key the
+//!    owner itself signed for**: the token list comes from the server, and
+//!    a bundle sealed to a key or a scope the server chose would hand it the
+//!    new generation;
 //! 4. the tokens to revoke, dropped in the same transaction.
 //!
 //! The server applies all of it or none of it, and refuses a batch built from
@@ -27,8 +30,31 @@ use crate::proto::record::RecordKind;
 use crate::seal::SealError;
 use crate::seal::record::{Writer, open_config_record, open_secret};
 
+/// What a rotation does with a surviving token that has no owner-signed
+/// record ([`crate::proto::api::token_record_signing_input`]): one registered
+/// by a client that predates records, or one whose record the server left
+/// out. The owner cannot tell the two apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Unsigned {
+    /// Stop, naming the tokens. Nothing is built.
+    #[default]
+    Refuse,
+    /// Take the server's entry as it stands, this once, and sign a record
+    /// for it so that it cannot be changed afterwards. If the server already
+    /// changed it, this seals the new generation to the server's key.
+    Trust,
+    /// Revoke them in this rotation.
+    Revoke,
+}
+
 pub struct Rotation {
     pub request: RotationRequest,
+    /// Tokens that had no record and were given one ([`Unsigned::Trust`]).
+    pub adopted: Vec<TokenId>,
+    /// Tokens that had no record and were revoked ([`Unsigned::Revoke`]),
+    /// beyond the ones the caller named.
+    pub dropped: Vec<TokenId>,
     /// The new generation, for the caller to keep using once the server accepts.
     pub new_bundle: FullBundle,
     pub new_descriptor: Descriptor,
@@ -50,7 +76,7 @@ impl std::fmt::Debug for Rotation {
 /// server refuses an incomplete batch). `current` is the owner's bundle for
 /// `descriptor`, which the caller has verified.
 #[allow(clippy::too_many_arguments)]
-pub fn build_rotation(
+pub fn build_rotation_with(
     owner: &OwnerKeys,
     status: &VaultStatus,
     descriptor: &Descriptor,
@@ -58,6 +84,7 @@ pub fn build_rotation(
     secrets: &[SecretVersion],
     configs: &[SecretVersion],
     revoke: &[TokenId],
+    unsigned: Unsigned,
     now: i64,
 ) -> Result<Rotation, SealError> {
     if current.generation != status.generation || descriptor.generation != status.generation {
@@ -87,6 +114,33 @@ pub fn build_rotation(
     {
         return Err(SealError::UnknownToken(*unknown));
     }
+    // The list is the server's. Before anything is sealed to a token, its
+    // scope and box key must be the ones this owner signed for it.
+    let mut revoke = revoke.to_vec();
+    let (mut adopted, mut dropped, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    for t in tokens {
+        if revoke.contains(&t.token_id) {
+            continue;
+        }
+        let scope = t.scope.get().ok_or_else(|| {
+            SealError::UnsupportedByClient(format!("token {} has an unknown scope", t.token_id))
+        })?;
+        match &t.record_sig {
+            Some(sig) => owner
+                .verify_token_record(&t.token_id, scope.code(), &t.box_pub, sig)
+                .map_err(|_| SealError::ForgedTokenRecord(t.token_id))?,
+            None => match unsigned {
+                Unsigned::Refuse => refused.push(t.token_id),
+                Unsigned::Trust => adopted.push(t.token_id),
+                Unsigned::Revoke => dropped.push(t.token_id),
+            },
+        }
+    }
+    if !refused.is_empty() {
+        return Err(SealError::UnsignedTokens(refused));
+    }
+    revoke.extend(&dropped);
+    let revoke = revoke.as_slice();
 
     let next = FullBundle::generate(status.generation + 1);
     let next_descriptor = next.descriptor(owner.vault_id(), descriptor.hash(), now);
@@ -150,7 +204,10 @@ pub fn build_rotation(
             SealError::UnsupportedByClient(format!("token {} has an unknown scope", t.token_id))
         })?;
         let bundle = seal_for_scope(owner, &t.box_pub, &t.token_id, scope, &next)?;
-        resealed.push(ResealedBundle::new(t.token_id, bundle));
+        let record = adopted
+            .contains(&t.token_id)
+            .then(|| owner.sign_token_record(&t.token_id, scope.code(), &t.box_pub));
+        resealed.push(ResealedBundle::new(t.token_id, bundle).with_record(record));
     }
 
     Ok(Rotation {
@@ -164,9 +221,37 @@ pub fn build_rotation(
             resealed,
             revoke.to_vec(),
         ),
+        adopted,
+        dropped,
         new_bundle: next,
         new_descriptor: next_descriptor,
     })
+}
+
+/// [`build_rotation_with`], refusing while a surviving token has no
+/// owner-signed record ([`Unsigned::Refuse`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_rotation(
+    owner: &OwnerKeys,
+    status: &VaultStatus,
+    descriptor: &Descriptor,
+    current: &FullBundle,
+    secrets: &[SecretVersion],
+    configs: &[SecretVersion],
+    revoke: &[TokenId],
+    now: i64,
+) -> Result<Rotation, SealError> {
+    build_rotation_with(
+        owner,
+        status,
+        descriptor,
+        current,
+        secrets,
+        configs,
+        revoke,
+        Unsigned::Refuse,
+        now,
+    )
 }
 
 #[cfg(test)]
@@ -254,7 +339,11 @@ mod tests {
             Some(
                 tokens
                     .iter()
-                    .map(|(scope, t)| TokenSummary::new(t.id(), *scope, 0, 0, t.box_pub(), None))
+                    .map(|(scope, t)| {
+                        TokenSummary::new(t.id(), *scope, 0, 0, t.box_pub(), None).with_record(
+                            Some(owner.sign_token_record(&t.id(), scope.code(), &t.box_pub())),
+                        )
+                    })
                     .collect(),
             ),
             None,
@@ -288,7 +377,7 @@ mod tests {
     fn a_rotation_re_encrypts_re_signs_and_reseals() {
         let f = fixture();
         let revoked = f.tokens[2].1.id(); // the read token
-        let r = build_rotation(
+        let r = build_rotation_with(
             &f.owner,
             &f.status,
             &f.descriptor,
@@ -296,6 +385,7 @@ mod tests {
             &f.secrets,
             &f.configs,
             &[revoked],
+            Unsigned::Refuse,
             500,
         )
         .unwrap();
@@ -362,7 +452,7 @@ mod tests {
         let mut forged = f.secrets.clone();
         forged[0].sig = crate::proto::ids::Sig64([0; 64]);
         assert!(
-            build_rotation(
+            build_rotation_with(
                 &f.owner,
                 &f.status,
                 &f.descriptor,
@@ -370,6 +460,7 @@ mod tests {
                 &forged,
                 &f.configs,
                 &[],
+                Unsigned::Refuse,
                 0
             )
             .is_err()
@@ -381,7 +472,7 @@ mod tests {
         let f = fixture();
         let old = FullBundle::generate(0);
         assert!(matches!(
-            build_rotation(
+            build_rotation_with(
                 &f.owner,
                 &f.status,
                 &f.descriptor,
@@ -389,6 +480,7 @@ mod tests {
                 &f.secrets,
                 &f.configs,
                 &[],
+                Unsigned::Refuse,
                 0
             ),
             Err(SealError::StaleGeneration { .. })
@@ -396,7 +488,7 @@ mod tests {
         let mut no_tokens = f.status.clone();
         no_tokens.tokens = None;
         assert!(matches!(
-            build_rotation(
+            build_rotation_with(
                 &f.owner,
                 &no_tokens,
                 &f.descriptor,
@@ -404,12 +496,13 @@ mod tests {
                 &f.secrets,
                 &f.configs,
                 &[],
+                Unsigned::Refuse,
                 0
             ),
             Err(SealError::TokensNotVisible)
         ));
         assert!(matches!(
-            build_rotation(
+            build_rotation_with(
                 &f.owner,
                 &f.status,
                 &f.descriptor,
@@ -417,9 +510,174 @@ mod tests {
                 &f.secrets,
                 &f.configs,
                 &[TokenId([7; 16])],
+                Unsigned::Refuse,
                 0
             ),
             Err(SealError::UnknownToken(_))
         ));
+    }
+
+    fn rotate(
+        f: &Fixture,
+        status: &VaultStatus,
+        unsigned: Unsigned,
+    ) -> Result<Rotation, SealError> {
+        build_rotation_with(
+            &f.owner,
+            status,
+            &f.descriptor,
+            &f.current,
+            &f.secrets,
+            &f.configs,
+            &[],
+            unsigned,
+            0,
+        )
+    }
+
+    /// What a malicious server would do: name its own key for a token that
+    /// reads secrets, and wait for the owner to rotate.
+    #[test]
+    fn a_box_key_the_owner_did_not_sign_for_is_never_sealed_to() {
+        let f = fixture();
+        let read = f
+            .tokens
+            .iter()
+            .find(|(s, _)| *s == Scope::Read)
+            .unwrap()
+            .1
+            .id();
+        let servers = TokenKeys::generate(f.owner.vault_id());
+        for unsigned in [Unsigned::Refuse, Unsigned::Trust, Unsigned::Revoke] {
+            let mut status = f.status.clone();
+            let entry = status
+                .tokens
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t.token_id == read)
+                .unwrap();
+            entry.box_pub = servers.box_pub();
+            assert!(matches!(
+                rotate(&f, &status, unsigned),
+                Err(SealError::ForgedTokenRecord(id)) if id == read
+            ));
+        }
+    }
+
+    /// The other substitution: a token that may only list names, reported as
+    /// one that holds every key.
+    #[test]
+    fn a_scope_the_owner_did_not_sign_for_gets_no_bundle() {
+        let f = fixture();
+        let meta = f
+            .tokens
+            .iter()
+            .find(|(s, _)| *s == Scope::Meta)
+            .unwrap()
+            .1
+            .id();
+        let mut status = f.status.clone();
+        let entry = status
+            .tokens
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t.token_id == meta)
+            .unwrap();
+        entry.scope = Scope::Admin.into();
+        assert!(matches!(
+            rotate(&f, &status, Unsigned::Trust),
+            Err(SealError::ForgedTokenRecord(id)) if id == meta
+        ));
+        // Nor does a record signed by someone else pass.
+        let other = NodeKey::generate().owner();
+        let mut status = f.status.clone();
+        let entry = &mut status.tokens.as_mut().unwrap()[0];
+        let scope = entry.scope.get().unwrap();
+        entry.record_sig =
+            Some(other.sign_token_record(&entry.token_id, scope.code(), &entry.box_pub));
+        assert!(matches!(
+            rotate(&f, &status, Unsigned::Refuse),
+            Err(SealError::ForgedTokenRecord(_))
+        ));
+    }
+
+    /// A token with no record cannot be checked, and stripping a record is
+    /// how a server would make a signed token look like an old one.
+    #[test]
+    fn a_token_without_a_record_stops_the_rotation_until_the_owner_decides() {
+        let f = fixture();
+        let mut status = f.status.clone();
+        let bare: Vec<TokenId> = {
+            let tokens = status.tokens.as_mut().unwrap();
+            tokens[1].record_sig = None;
+            tokens[3].record_sig = None;
+            vec![tokens[1].token_id, tokens[3].token_id]
+        };
+        match rotate(&f, &status, Unsigned::Refuse) {
+            Err(SealError::UnsignedTokens(ids)) => assert_eq!(ids, bare),
+            other => panic!("expected UnsignedTokens, got {other:?}"),
+        }
+        let e = rotate(&f, &status, Unsigned::Refuse)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("--revoke-unsigned") && e.contains("--trust-unsigned"),
+            "{e}"
+        );
+
+        // Revoked: they are in the revoke list and get no bundle.
+        let r = rotate(&f, &status, Unsigned::Revoke).unwrap();
+        assert_eq!(r.dropped, bare);
+        assert!(r.adopted.is_empty());
+        assert_eq!(r.request.revoke, bare);
+        assert_eq!(r.request.tokens.len(), f.tokens.len() - 2);
+        assert!(r.request.tokens.iter().all(|t| !bare.contains(&t.token_id)));
+        assert!(r.request.tokens.iter().all(|t| t.record_sig.is_none()));
+
+        // Trusted: each gets a bundle and a record the owner's key verifies,
+        // for the scope and key the list named. The others carry none.
+        let r = rotate(&f, &status, Unsigned::Trust).unwrap();
+        assert_eq!(r.adopted, bare);
+        assert!(r.dropped.is_empty() && r.request.revoke.is_empty());
+        assert_eq!(r.request.tokens.len(), f.tokens.len());
+        for resealed in &r.request.tokens {
+            let entry = status
+                .tokens
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|t| t.token_id == resealed.token_id)
+                .unwrap();
+            match &resealed.record_sig {
+                Some(sig) => {
+                    assert!(bare.contains(&resealed.token_id));
+                    f.owner
+                        .verify_token_record(
+                            &entry.token_id,
+                            entry.scope.get().unwrap().code(),
+                            &entry.box_pub,
+                            sig,
+                        )
+                        .unwrap();
+                }
+                None => assert!(!bare.contains(&resealed.token_id)),
+            }
+        }
+        // A token the caller revokes needs no record.
+        let r = build_rotation_with(
+            &f.owner,
+            &status,
+            &f.descriptor,
+            &f.current,
+            &f.secrets,
+            &f.configs,
+            &bare,
+            Unsigned::Refuse,
+            0,
+        )
+        .unwrap();
+        assert_eq!(r.request.revoke, bare);
     }
 }

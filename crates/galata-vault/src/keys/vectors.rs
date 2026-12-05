@@ -439,6 +439,20 @@ fn signatures(op: &str, i: Inputs<'_>) -> Step<Outcome> {
                 owner.sign_bundle(&token, scope, generation, &sealed),
             )
         }
+        "token_record" => {
+            let owner = node(i, "owner_node_key")?.owner();
+            let (token, scope) = (TokenId(i.arr("token_id")?), i.u8("scope_code")?);
+            let box_pub = Key32(i.arr("box_pub")?);
+            signed(
+                crate::proto::api::token_record_signing_input(
+                    &owner.vault_id(),
+                    &token,
+                    scope,
+                    &box_pub,
+                ),
+                owner.sign_token_record(&token, scope, &box_pub),
+            )
+        }
         "children" => {
             let owner = node(i, "owner_node_key")?.owner();
             let input = children_signing_input(&owner.vault_id(), i.u64("version")?, &i.hex("ct")?);

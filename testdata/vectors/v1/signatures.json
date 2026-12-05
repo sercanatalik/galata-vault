@@ -310,6 +310,40 @@
     },
     {
       "id": "signatures-019",
+      "description": "the owner signs a read token's scope and box key",
+      "spec": "signatures.md#4.1",
+      "op": "token_record",
+      "inputs": {
+        "owner_node_key": "cde3e391e8ac271b784b0f8a03209cd109a651e1fdcb87cdc8b663667734602e",
+        "token_id": "abababababababababababababababab",
+        "scope_code": 3,
+        "box_pub": "e46ccdf4c1cd6930d17cecbf073c41bda7d22e2d83492c49bc7c45d14b21cd22"
+      },
+      "expect": "success",
+      "outputs": {
+        "signing_input": "67762f76312f746f6b656e00e9cb749994ea300f5bbf5285cba1056dabababababababababababababababab03e46ccdf4c1cd6930d17cecbf073c41bda7d22e2d83492c49bc7c45d14b21cd22",
+        "sig": "4ed42ee23d1c468601677df68352a03324722658aa4affab377c9c2f85a22b7c6df9a890410357383c8996692b3545609d4fae66074eaf134c2e1f64a4e52b06"
+      }
+    },
+    {
+      "id": "signatures-020",
+      "description": "the same token and key as an admin token: another signature",
+      "spec": "signatures.md#4.1",
+      "op": "token_record",
+      "inputs": {
+        "owner_node_key": "cde3e391e8ac271b784b0f8a03209cd109a651e1fdcb87cdc8b663667734602e",
+        "token_id": "abababababababababababababababab",
+        "scope_code": 4,
+        "box_pub": "e46ccdf4c1cd6930d17cecbf073c41bda7d22e2d83492c49bc7c45d14b21cd22"
+      },
+      "expect": "success",
+      "outputs": {
+        "signing_input": "67762f76312f746f6b656e00e9cb749994ea300f5bbf5285cba1056dabababababababababababababababab04e46ccdf4c1cd6930d17cecbf073c41bda7d22e2d83492c49bc7c45d14b21cd22",
+        "sig": "9074f175510c0b99a09e10246f4dcc9bd09763ff1b36b6184106a5b803546a9b519d215cb7b9b0fe53a2423feb9774dec8515d81a3db01bde1ec94b7bfa7740f"
+      }
+    },
+    {
+      "id": "signatures-021",
       "description": "the owner signs the children record at version 2",
       "spec": "signatures.md#6",
       "op": "children",
@@ -325,7 +359,7 @@
       }
     },
     {
-      "id": "signatures-020",
+      "id": "signatures-022",
       "description": "a token-auth key signs frame(gv/v1/report, token_id ‖ ts)",
       "spec": "signatures.md#7",
       "op": "report",
@@ -342,7 +376,7 @@
       }
     },
     {
-      "id": "signatures-021",
+      "id": "signatures-023",
       "description": "a token-auth key signs frame(gv/v1/report, token_id ‖ ts)",
       "spec": "signatures.md#7",
       "op": "report",
@@ -359,7 +393,7 @@
       }
     },
     {
-      "id": "signatures-022",
+      "id": "signatures-024",
       "description": "a signature verifies under its key",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -372,7 +406,7 @@
       "outputs": {}
     },
     {
-      "id": "signatures-023",
+      "id": "signatures-025",
       "description": "a flipped signature bit",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -384,7 +418,7 @@
       "expect": "bad_signature"
     },
     {
-      "id": "signatures-024",
+      "id": "signatures-026",
       "description": "another message",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -396,7 +430,7 @@
       "expect": "bad_signature"
     },
     {
-      "id": "signatures-025",
+      "id": "signatures-027",
       "description": "another key",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -408,7 +442,7 @@
       "expect": "bad_signature"
     },
     {
-      "id": "signatures-026",
+      "id": "signatures-028",
       "description": "s + L: the same scalar, not reduced (RFC 8032 requires s < L)",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -420,7 +454,7 @@
       "expect": "bad_signature"
     },
     {
-      "id": "signatures-027",
+      "id": "signatures-029",
       "description": "a small-order public key (the identity point) accepting anything",
       "spec": "signatures.md#1",
       "op": "verify",
@@ -432,7 +466,7 @@
       "expect": "bad_signature"
     },
     {
-      "id": "signatures-028",
+      "id": "signatures-030",
       "description": "a public key that is not a curve point",
       "spec": "signatures.md#1",
       "op": "verify",

@@ -283,7 +283,7 @@ MUST return the same document as a server with the same policy.
 | Field | Type | Meaning |
 |---|---|---|
 | `protocols` | array of strings | The protocol versions served: `["1"]`. |
-| `formats` | object | The version of each format this build implements: `descriptor` 2, `bundle` 2, `envelope` 3, `children` 2, `audit_row` 3 (the row format it writes), `request_signature` 2. 0 or absent means not advertised. |
+| `formats` | object | The version of each format this build implements: `descriptor` 2, `bundle` 2, `envelope` 3, `children` 2, `audit_row` 3 (the row format it writes), `request_signature` 2, `token_record` 1 (the server stores owner-signed token records and returns them with the token list, signatures.md#4.1). 0 or absent means not advertised. |
 | `proof_of_work` | `{"difficulty": n}` or null | What vault creation needs; null when it needs no challenge (hosted.md#2). |
 | `idle_expiry_days` | number or null | Days without an authenticated request before a vault expires; null when no vault expires (hosted.md#3). |
 | `limits` | object | The per-vault quotas: `max_names`, `max_value_bytes`, `max_versions`, `max_vault_bytes` (secrets and configs together), `max_tokens`, `max_configs`, `max_config_bytes`, `max_config_versions`. |
@@ -302,7 +302,8 @@ A default server's document:
 ```json
 {
   "protocols": ["1"],
-  "formats": {"descriptor": 2, "bundle": 2, "envelope": 3, "children": 2, "audit_row": 3, "request_signature": 2},
+  "formats": {"descriptor": 2, "bundle": 2, "envelope": 3, "children": 2, "audit_row": 3, "request_signature": 2,
+              "token_record": 1},
   "proof_of_work": null,
   "idle_expiry_days": null,
   "limits": {"max_names": 200, "max_value_bytes": 16384, "max_versions": 20, "max_vault_bytes": 4194304,
@@ -443,11 +444,11 @@ no response body does, except the audit row (#7.2).
 - `CreateVaultRequest`: `{"challenge": string? (absent when none), "nonce": u64? (absent when none), "vault_id": VaultId, "owner_sign_pub": Key32, "owner_box_pub": Key32, "descriptor": SignedDescriptor, "owner_bundle": SignedBundle}`.
 - `CreateVaultResponse`: `{"vault_id": VaultId, "generation": u32, "expires_at": i64?}`.
 - `VaultStatus`: `{"vault_id", "generation": u32, "revision": u64, "owner_sign_pub": Key32, "owner_box_pub": Key32, "descriptor": SignedDescriptor, "config_count": u32, "created_at": i64, "last_active_at": i64, "expires_at": i64?, "bytes_used": u64, "limits": Limits, "tokens": [TokenSummary]?, "owner_bundle": SignedBundle?}`.
-- `TokenSummary`: `{"token_id": TokenId, "scope": string (tolerant, #7.3), "created_at": i64, "expires_at": i64, "box_pub": Key32, "allow_list": [NameHmac]?}`.
+- `TokenSummary`: `{"token_id": TokenId, "scope": string (tolerant, #7.3), "created_at": i64, "expires_at": i64, "box_pub": Key32, "allow_list": [NameHmac]?, "record_sig": Sig64? (the owner's token record, signatures.md#4.1; absent for a token registered without one)}`.
 - `DescriptorList`: `{"descriptors": [SignedDescriptor]}`.
 - `RotationRequest`: `{"from_generation": u32, "from_revision": u64, "descriptor": SignedDescriptor, "owner_bundle": SignedBundle, "secrets": [RotatedVersion], "configs": [RotatedVersion], "tokens": [ResealedBundle], "revoke": [TokenId]}`.
 - `RotatedVersion`: `{"old_name_hmac": NameHmac, "version": u64, "name_hmac": NameHmac, "name_ct": B64, "value_ct": B64? (null for a tombstone), "written_at": i64, "sig": Sig64}`.
-- `ResealedBundle`: `{"token_id": TokenId, "bundle": SignedBundle}`.
+- `ResealedBundle`: `{"token_id": TokenId, "bundle": SignedBundle, "record_sig": Sig64? (a token record the owner signs in this rotation for a token that had none, protocol.md#8)}`.
 - `RotationResponse`: `{"generation": u32}`.
 - `DeleteVaultResponse`: `{"vault_id": VaultId}`.
 - `ChildrenBlob`: `{"version": u64, "ct": B64, "sig": Sig64}` (`records.md#5`); both the request and the response of the children endpoints.
@@ -455,7 +456,7 @@ no response body does, except the audit row (#7.2).
 <a id="8.3"></a>
 ### 8.3 Tokens
 
-- `RegisterTokenRequest`: `{"token_id": TokenId, "auth_pub": Key32, "box_pub": Key32, "scope": string (strict: a scope the server does not know is refused), "ttl_secs": u64 (0: the scope's default), "allow_list": [NameHmac]?, "generation": u32, "bundle": SignedBundle}`.
+- `RegisterTokenRequest`: `{"token_id": TokenId, "auth_pub": Key32, "box_pub": Key32, "scope": string (strict: a scope the server does not know is refused), "ttl_secs": u64 (0: the scope's default), "allow_list": [NameHmac]?, "generation": u32, "bundle": SignedBundle, "record_sig": Sig64? (signatures.md#4.1; absent only from a client that predates it)}`.
 - `RegisterTokenResponse`: `{"token_id": TokenId, "expires_at": i64}`.
 - `TokenSelf`: `{"token_id": TokenId, "vault_id": VaultId, "scope": string (tolerant), "expires_at": i64, "allow_list": [NameHmac]?, "owner_sign_pub": Key32, "descriptor": SignedDescriptor, "bundle": SignedBundle}`.
 - `ReportTokenRequest`: `{"token_id": TokenId, "ts": i64, "sig": Sig64}` (`signatures.md#7`).

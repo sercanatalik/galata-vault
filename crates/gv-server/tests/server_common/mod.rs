@@ -27,7 +27,7 @@ use galata_vault::proto::ids::{B64, Hash32, TokenId, VaultId};
 use galata_vault::proto::pow;
 use galata_vault::proto::record::RecordKind;
 use galata_vault::proto::sig::SignedRequest;
-use galata_vault::seal::{ConfigFormat, Rotation, Writer, WrittenRecord, build_rotation};
+use galata_vault::seal::{ConfigFormat, Rotation, Writer, WrittenRecord, build_rotation_with};
 use galata_vault::server::journal::{FileJournal, Journal};
 use galata_vault::server::{AppState, Clock, ServerConfig, router};
 use http_body_util::BodyExt;
@@ -396,7 +396,7 @@ impl Harness {
         let status = self.status(&v.owner).await;
         let secrets = self.versions(v, RecordKind::Secret);
         let configs = self.versions(v, RecordKind::Config);
-        let rotation = build_rotation(
+        let rotation = build_rotation_with(
             &v.owner,
             &status,
             &v.descriptor,
@@ -404,6 +404,7 @@ impl Harness {
             &secrets,
             &configs,
             revoke,
+            galata_vault::seal::Unsigned::Refuse,
             self.now(),
         )
         .unwrap();
@@ -508,6 +509,10 @@ impl Harness {
             None,
             v.full.generation,
             seal_for_scope(&v.owner, &t.box_pub(), &t.id(), scope, &v.full).unwrap(),
+        )
+        .with_record(
+            v.owner
+                .sign_token_record(&t.id(), scope.code(), &t.box_pub()),
         )
     }
 

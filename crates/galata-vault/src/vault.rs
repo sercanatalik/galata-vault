@@ -37,9 +37,23 @@ use crate::proto::path::Segment;
 use crate::proto::pow;
 use crate::proto::record::RecordKind;
 use crate::seal::{
-    ConfigFormat, Opened, OpenedConfig, OpenedRecord, Writer, WrittenRecord, build_rotation,
-    open_config_record, open_name, open_secret, verify_listed, verify_meta,
+    ConfigFormat, Opened, OpenedConfig, OpenedRecord, Unsigned, Writer, WrittenRecord,
+    build_rotation_with, open_config_record, open_name, open_secret, verify_listed, verify_meta,
 };
+
+/// What a rotation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Rotated {
+    /// The generation the vault is at now.
+    pub generation: u32,
+    /// Tokens that had no owner-signed record and were given one, on the
+    /// server's word for their scope and box key ([`Unsigned::Trust`]).
+    pub adopted: Vec<TokenId>,
+    /// Tokens that had no owner-signed record and were revoked
+    /// ([`Unsigned::Revoke`]).
+    pub dropped: Vec<TokenId>,
+}
 use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
@@ -1396,7 +1410,19 @@ impl Handle {
     /// Move the vault to a new generation, dropping `revoke` in the same
     /// transaction. Owner-only. Returns the new generation;
     /// [`Handle::refresh`] adopts it.
+    ///
+    /// Refused while a surviving token has no owner-signed record: see
+    /// [`Handle::rotate_with`].
     pub fn rotate(&self, revoke: &[TokenId]) -> Result<u32, Error> {
+        self.rotate_with(revoke, Unsigned::Refuse)
+            .map(|r| r.generation)
+    }
+
+    /// [`Handle::rotate`], saying what to do with a surviving token the
+    /// owner never signed a record for. Every other token's scope and box
+    /// key are checked against its record before anything is sealed to it;
+    /// one that does not match stops the rotation.
+    pub fn rotate_with(&self, revoke: &[TokenId], unsigned: Unsigned) -> Result<Rotated, Error> {
         let owner = self.owner()?;
         let v = self.view();
         let full = self.full(&v)?;
@@ -1432,7 +1458,7 @@ impl Handle {
                 Err(Error::NotFound { .. }) => continue,
                 Err(e) => return Err(e),
             };
-            let rotation = build_rotation(
+            let rotation = build_rotation_with(
                 owner,
                 &status,
                 &v.descriptor,
@@ -1440,11 +1466,18 @@ impl Handle {
                 &secrets,
                 &configs,
                 revoke,
+                unsigned,
                 now(),
             )
             .map_err(|e| Error::seal(e, format!("{}: preparing the rotation", self.label)))?;
             match self.api.rotate(owner, &rotation.request) {
-                Ok(a) => return Ok(self.take(a).generation),
+                Ok(a) => {
+                    return Ok(Rotated {
+                        generation: self.take(a).generation,
+                        adopted: rotation.adopted,
+                        dropped: rotation.dropped,
+                    });
+                }
                 // Someone wrote meanwhile: rebuild from the new revision.
                 Err(e) if e.code() == Some(ErrorCode::Conflict) => continue,
                 Err(e) => return Err(self.server_err(e)),
@@ -1467,9 +1500,26 @@ impl Handle {
         let owner = self.owner()?;
         let v = self.view();
         let full = self.full(&v)?;
+        // The record is what lets a later rotation check this token's scope
+        // and box key instead of taking the server's word. A server that
+        // does not keep it would lose it, so nothing is minted there.
+        let keeps_records = self
+            .api
+            .capabilities()
+            .map_err(|e| self.server_err(e))?
+            .and_then(|c| c.formats)
+            .is_some_and(|f| f.token_record >= 1);
+        if !keeps_records {
+            return Err(Error::other(format!(
+                "{}: this server does not keep owner-signed token records, so a token minted \
+                 here could not be checked at the next rotation; update the server first",
+                self.label
+            )));
+        }
         let token = TokenKeys::generate(self.vault_id);
         let bundle = seal_for_scope(owner, &token.box_pub(), &token.id(), scope, full)
             .map_err(|e| Error::key(e, format!("{}: minting a {scope} token", self.label)))?;
+        let record = owner.sign_token_record(&token.id(), scope.code(), &token.box_pub());
         let request = RegisterTokenRequest::new(
             token.id(),
             token.auth_pub(),
@@ -1479,7 +1529,8 @@ impl Handle {
             allow_list,
             full.generation,
             bundle,
-        );
+        )
+        .with_record(record);
         let answer = self
             .api
             .register_token(owner, &request)

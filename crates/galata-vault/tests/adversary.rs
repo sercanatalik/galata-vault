@@ -13,7 +13,8 @@
 
 use galata_vault::keys::{FullBundle, NameContext, NodeKey, TokenKeys, WriterKey, seal_for_scope};
 use galata_vault::proto::api::{
-    PutSecretRequest, PutSecretResponse, SecretList, SecretVersion, TokenSelf, VaultStatus,
+    PutSecretRequest, PutSecretResponse, SecretList, SecretVersion, TokenSelf, TokenSummary,
+    VaultStatus,
 };
 use galata_vault::proto::audit::Actor;
 use galata_vault::proto::children::{ChildrenBlob, ChildrenRecord};
@@ -626,6 +627,75 @@ fn a_rolled_back_generation_is_refused() {
     w.adv.serve_recorded(me);
     let stale = w.open(&token).unwrap();
     integrity(stale.set_pins(pins).unwrap_err(), code::GENERATION_ROLLBACK);
+}
+
+/// The token list is the server's, and at a rotation the owner seals the
+/// next generation's keys to what it names. A server that names its own key
+/// for a token that reads secrets, or calls a token that lists names one
+/// that holds every key, is refused: neither is what the owner signed for
+/// when it minted the token. Nor may it make a signed token look like one
+/// from before records existed by leaving the record out. In every case
+/// nothing is sent.
+#[test]
+fn a_token_key_or_scope_the_server_substituted_is_refused_at_rotation() {
+    let w = world();
+    w.put("S", b"top secret");
+    let read = w.mint(Scope::Read).id();
+    let meta = w.mint(Scope::Meta).id();
+    let servers = TokenKeys::generate(VaultId([0; 16]));
+    let status = Matcher::get("/v1/vault");
+    let rotations = |w: &World| {
+        w.adv
+            .log()
+            .iter()
+            .filter(|l| l.method == "POST" && l.path.starts_with("/v1/vault/rotations"))
+            .count()
+    };
+    fn entry(st: &mut VaultStatus, id: galata_vault::proto::ids::TokenId) -> &mut TokenSummary {
+        st.tokens
+            .as_mut()
+            .expect("the owner is sent the token list")
+            .iter_mut()
+            .find(|t| t.token_id == id)
+            .expect("the token is listed")
+    }
+
+    // Its own key, for the token that holds the vault key.
+    let key = servers.box_pub();
+    w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+        entry(st, read).box_pub = key;
+    });
+    w.adv.clear_log();
+    integrity(refused(w.owner.rotate(&[])), code::BAD_SIGNATURE);
+    assert_eq!(rotations(&w), 0, "a rotation was sent");
+
+    // A names-only token, promoted to one that holds every key.
+    w.adv.clear_rules();
+    w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+        entry(st, meta).scope = Scope::Admin.into();
+    });
+    integrity(refused(w.owner.rotate(&[])), code::BAD_SIGNATURE);
+    assert_eq!(rotations(&w), 0, "a rotation was sent");
+
+    // The same key, with the record left out so there is nothing to check.
+    w.adv.clear_rules();
+    w.adv.rewrite_as::<VaultStatus>(status, move |st| {
+        let e = entry(st, read);
+        e.box_pub = key;
+        e.record_sig = None;
+    });
+    let e = refused(w.owner.rotate(&[]));
+    assert!(
+        e.message().contains("no owner-signed record"),
+        "{}",
+        e.message()
+    );
+    assert_eq!(rotations(&w), 0, "a rotation was sent");
+
+    // Left alone, the same vault rotates.
+    w.adv.clear_rules();
+    assert_eq!(w.owner.rotate(&[]).unwrap(), 2);
+    assert_eq!(rotations(&w), 1);
 }
 
 /// A genuine record from another vault, or of the other kind, does not pass

@@ -33,11 +33,29 @@ pub use record::{
     OpenedRecord, Writer, WrittenRecord, open_config_record, open_name, open_secret, verify_listed,
     verify_meta, verify_version,
 };
-pub use rotation::{Rotation, build_rotation};
+pub use rotation::{Rotation, Unsigned, build_rotation, build_rotation_with};
 
 use crate::keys::KeyError;
 use crate::proto::ids::TokenId;
 use crate::proto::integrity::IntegrityError;
+
+fn unsigned_tokens(ids: &[TokenId]) -> String {
+    let list = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} token{} no owner-signed record ({list}), so the key the server names for {} \
+         cannot be checked and a rotation would seal the new keys to it unverified; \
+         revoke {} in this rotation and mint again, or trust the server's entry once \
+         (on the command line: `rotate --revoke-unsigned` or `rotate --trust-unsigned`)",
+        ids.len(),
+        if ids.len() == 1 { " has" } else { "s have" },
+        if ids.len() == 1 { "it" } else { "them" },
+        if ids.len() == 1 { "it" } else { "them" },
+    )
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SealError {
@@ -67,6 +85,18 @@ pub enum SealError {
     TokensNotVisible,
     #[error("token {0} is not in this vault")]
     UnknownToken(TokenId),
+    /// A token's entry in the server's list does not carry the record the
+    /// owner signed for it: its scope or its box key is not the one the
+    /// owner registered. Nothing was built or sent.
+    #[error(
+        "token {0}: the server's entry for it does not match the record the owner signed \
+         (its scope or its box key was changed); nothing was sealed to it"
+    )]
+    ForgedTokenRecord(TokenId),
+    /// Tokens the owner never signed a record for: registered before
+    /// records existed, or stripped of theirs. Nothing was built or sent.
+    #[error("{}", unsigned_tokens(.0))]
+    UnsignedTokens(Vec<TokenId>),
     #[error(
         "the ciphertext holds a {found}, not a {expected}; the server may have swapped entries"
     )]

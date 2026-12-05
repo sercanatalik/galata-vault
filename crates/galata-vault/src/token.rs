@@ -359,6 +359,7 @@ impl Vault {
                         .map(|h| names.get(h).cloned().unwrap_or_else(|| "?".into()))
                         .collect()
                 }),
+                signed: t.record_sig.is_some(),
             })
             .collect())
     }

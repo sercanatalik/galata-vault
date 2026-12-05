@@ -147,7 +147,23 @@ pub enum Command {
     Token(TokenCommand),
     /// Move the environment's vault to a new generation: fresh keys, every
     /// record re-encrypted and re-signed. Owner only.
-    Rotate,
+    ///
+    /// Each token's bundle is resealed only to the key the owner signed for
+    /// it when it was minted. A token minted before 0.6.2 has no such
+    /// record, and stops the rotation until one of the two flags says what
+    /// becomes of it.
+    Rotate {
+        /// Revoke every token that has no owner-signed record, in this
+        /// rotation. Mint new ones afterwards.
+        #[arg(long, conflicts_with = "trust_unsigned")]
+        revoke_unsigned: bool,
+        /// Keep every token that has no owner-signed record, taking the
+        /// server's word for its scope and key this once, and sign a record
+        /// for it. Only for a server you have no reason to doubt: a server
+        /// that changed a token's key receives the new generation's keys.
+        #[arg(long)]
+        trust_unsigned: bool,
+    },
     /// Re-root a node (default: the selected environment): a fresh key and
     /// fresh vaults for it and every environment below it. Nothing held
     /// before (the old key, an ancestor's key, any token) reaches the new

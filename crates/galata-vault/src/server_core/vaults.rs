@@ -144,6 +144,7 @@ pub(crate) fn status(core: &Core, caller: &Caller) -> Result<CoreResponse, CoreE
                         t.box_pub,
                         t.allow_list,
                     )
+                    .with_record(t.record_sig)
                 })
                 .collect(),
         )

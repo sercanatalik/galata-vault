@@ -9,7 +9,9 @@ use axum::http::StatusCode;
 use common::{Harness, Pre};
 use galata_vault::proto::api::{Scope, SecretList, SecretVersion};
 use galata_vault::proto::record::RecordKind;
-use galata_vault::seal::{ConfigFormat, Writer, build_rotation, open_config_record, open_secret};
+use galata_vault::seal::{
+    ConfigFormat, Writer, build_rotation_with, open_config_record, open_secret,
+};
 
 #[tokio::test]
 async fn one_name_can_be_a_secret_and_a_config() {
@@ -277,7 +279,7 @@ async fn a_rotation_must_carry_every_config() {
     h.write_config(&v, "app", b"a = 1", Pre::Create).await;
     let config_token = h.mint(&v, Scope::Config).await;
     let status = h.status(&v.owner).await;
-    let rotation = build_rotation(
+    let rotation = build_rotation_with(
         &v.owner,
         &status,
         &v.descriptor,
@@ -285,6 +287,7 @@ async fn a_rotation_must_carry_every_config() {
         &h.versions(&v, RecordKind::Secret),
         &h.versions(&v, RecordKind::Config),
         &[],
+        galata_vault::seal::Unsigned::Refuse,
         h.now(),
     )
     .unwrap();

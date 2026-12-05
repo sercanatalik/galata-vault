@@ -37,6 +37,8 @@ mod env;
 pub(crate) mod kit;
 mod rekey;
 
+pub use crate::seal::Unsigned;
+pub use crate::vault::Rotated;
 pub use env::{Environment, MintedToken, Revocation, TokenInfo};
 pub use kit::{KIT_VERSION, Kit, KitKind, default_file_name};
 pub use rekey::{PendingRekey, RekeyAborted, RekeyOutcome};

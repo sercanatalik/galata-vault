@@ -12,6 +12,51 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Security
+
+- **A server could have a rotation hand it the vault's keys.** At a rotation
+  the owner reseals each surviving token's key bundle, and it sealed to the
+  box key and for the scope in the token list the server returned. Nothing
+  in that list was signed. A malicious server could name its own key for a
+  `read` or `admin` token, or report a `meta` token as `admin`, and the
+  owner's next rotation would seal the new generation's keys to it. Every
+  release up to 0.6.1 is affected. The server could not do this on its own:
+  it needed the owner to rotate.
+
+  The owner now signs a record of each token's scope and box key when it
+  mints the token (`gv/v1/token`, `docs/spec/signatures.md#4.1`). The server
+  stores it and returns it with the token list, and the owner checks it
+  before a rotation seals anything; a token whose entry does not match its
+  record stops the rotation with `bad_signature`, and nothing is sent.
+
+  **What you need to do.** Update the server first, then the clients: a
+  0.6.2 client does not mint against a server that does not keep records.
+  Tokens minted before 0.6.2 have no record and cannot be checked, so
+  `gv rotate` refuses while any is left, naming them (`gv token ls` marks
+  them `unsigned`). `gv rotate --revoke-unsigned` revokes them in the
+  rotation, and you mint new ones; `gv rotate --trust-unsigned` keeps them on
+  the server's word, once, and signs a record for each. Use the first unless
+  you run the server yourself and have no reason to doubt it. If a server
+  you did not control has seen a rotation of a vault with `read` or `admin`
+  tokens, treat the secrets in that vault as possibly read and change them.
+
+### Changed
+
+- **`gv rotate` takes `--revoke-unsigned` and `--trust-unsigned`**, and
+  reports which tokens it revoked or kept under them. In the SDK,
+  `Environment::rotate_with` takes the same decision as `owner::Unsigned`;
+  `rotate` refuses, and so does `seal::build_rotation`;
+  `seal::build_rotation_with` takes the decision. Two server-side structs,
+  `backend::NewToken` and `backend::TokenRow`, and `seal::Rotation` gain
+  fields, which a caller that builds them by name has to fill in.
+- **Formats.** No stored or signed format changes. The token record is a new
+  signature under a new label; `RegisterTokenRequest`, `TokenSummary` and
+  `ResealedBundle` gain an optional `record_sig`, and the capabilities
+  advertise `formats.token_record` 1. This release reads and writes
+  descriptor 2, bundle 2, envelope 3, children 2, audit row 3 and request
+  signature 2, as 0.6.1 did. The server's database moves to schema 2 (one
+  new column); a 0.6.1 server refuses a database that 0.6.2 has opened.
+
 ## [0.6.1] - 2026-12-04
 
 ### Security

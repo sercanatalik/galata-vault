@@ -116,6 +116,25 @@ The owner signing key signs
 Verified by the holder before it opens the seal (records.md#2.5), and by the
 server when a token is registered and when a rotation reseals bundles.
 
+<a id="4.1"></a>
+### 4.1 Token record signature
+
+The owner signing key signs
+
+```
+frame("gv/v1/token", vault_id(16) ‖ token_id(16) ‖ scope(u8) ‖ box_pub(32))
+```
+
+with the scope code of records.md#2.2: the owner's own statement of what a
+token may hold and which key its bundle is sealed to. It is made when the
+token is minted (protocol.md#3), stored by the server and returned with the
+token list. Verified by the server when a token is registered and when a
+rotation supplies one, and by the owner before a rotation seals anything to
+the token (protocol.md#8): the token list is the server's, and without the
+record a rotating owner would seal the next generation's keys to whatever
+key and scope the list named. Conformance: "token records are kept and
+returned" (README.md#6).
+
 <a id="5"></a>
 ## 5. Record (writer) signature
 
@@ -160,6 +179,7 @@ crosses the wire (protocol.md#11).
 | request | owner signing key or `token_auth` | server | the text of §2.1 | §2 |
 | descriptor | owner signing key | server; every client | `frame(gv/v1/descriptor, descriptor)` | records.md#1.2 |
 | bundle | owner signing key | server; the holder | `frame(gv/v1/bundle, …)` | records.md#2.4 |
+| token record | owner signing key | server; the rotating owner | `frame(gv/v1/token, …)` | §4.1 |
 | record | the generation's writer key for the kind | server; every client | `frame(gv/v1/record, …)` | records.md#4 |
 | children | owner signing key | server; the owner | `frame(gv/v1/children, …)` | records.md#5.2 |
 | leaked-token report | `token_auth` | server | `frame(gv/v1/report, token_id ‖ ts)` | §7 |

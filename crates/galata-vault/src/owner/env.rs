@@ -11,8 +11,9 @@ use crate::proto::tolerant::Tolerant;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
+use crate::seal::Unsigned;
 use crate::token::Vault;
-use crate::vault::Handle;
+use crate::vault::{Handle, Rotated};
 
 /// An environment's vault, opened with its owner key by
 /// [`crate::owner::Owner::environment`]. Everything a [`Vault`] does is
@@ -56,6 +57,10 @@ pub struct TokenInfo {
     pub expires_at: i64,
     /// A read token's allow-list, names decrypted (`?` for one not found).
     pub only: Option<Vec<String>>,
+    /// Whether the server's entry carries a record of this token's scope
+    /// and box key. Whether the owner signed it is checked at rotation, by
+    /// the owner; a token without one cannot be checked at all.
+    pub signed: bool,
 }
 
 /// A token just minted. The token string is shown once, through
@@ -215,6 +220,7 @@ impl Environment {
                         .map(|h| names.get(h).cloned().unwrap_or_else(|| "?".into()))
                         .collect()
                 }),
+                signed: t.record_sig.is_some(),
             })
             .collect())
     }
@@ -287,7 +293,19 @@ impl Environment {
     /// re-encrypted and re-signed, every token's bundle resealed. Returns the
     /// new generation. Open the environment again (or
     /// [`Vault::refresh`]) to use it.
+    ///
+    /// Before anything is sealed to a token, its scope and box key are
+    /// checked against the record the owner signed when it was minted. A
+    /// token with no record stops the rotation: use
+    /// [`Environment::rotate_with`] to say what becomes of it.
     pub fn rotate(&self) -> Result<u32, Error> {
         self.handle().rotate(&[])
+    }
+
+    /// [`Environment::rotate`], with a decision for tokens that have no
+    /// owner-signed record: revoke them, or trust the server's entry once
+    /// and sign a record for it.
+    pub fn rotate_with(&self, unsigned: Unsigned) -> Result<Rotated, Error> {
+        self.handle().rotate_with(&[], unsigned)
     }
 }

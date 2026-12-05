@@ -31,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -50,7 +50,7 @@ homepage = "https://sercanatalik.github.io/galata-vault/"
 [workspace.dependencies]
 # No default features here: a member names `http` when it wants the HTTP
 # transport (the `mcp` feature does; the SDK forwards it as its own default feature).
-galata-vault = { version = "0.6.2", path = "crates/galata-vault" }
+galata-vault = { version = "0.7.0", path = "crates/galata-vault" }
 
 age = "=0.13.0"
 anyhow = "1"

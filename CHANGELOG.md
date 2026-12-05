@@ -12,6 +12,8 @@ marker guarantees.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
 ### Added
 
 - **Hybrid post-quantum encryption.** A vault's values, config documents,
@@ -428,7 +430,8 @@ attestations on the GitHub release.
   other than your own, and what this build deliberately does not implement.
 - This changelog, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
-[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.7.0
 [0.6.2]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.2
 [0.6.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.1
 [0.6.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.0

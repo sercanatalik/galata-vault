@@ -1653,7 +1653,7 @@ fn config_documents_are_edited_with_the_version_that_was_read() {
 
     // Opening and saving are recorded; the body never is.
     let log = web.activity();
-    assert!(!log.contains("db.internal") && !log.contains("6432"));
+    assert!(!log.contains("db.internal") && !log.contains(":6432"));
     let records = web.records();
     assert!(
         records

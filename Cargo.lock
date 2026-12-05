@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "galata-vault"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "age",
  "anyhow",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "gv"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "gv-adversary"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "galata-vault",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "gv-conformance"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "axum",
  "galata-vault",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "gv-mcp"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "gv-py"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "galata-vault",
  "pyo3",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "gv-server"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "gv-web"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "galata-vault",

@@ -12,6 +12,8 @@ marker guarantees.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-05
+
 ### Security
 
 - **A server could have a rotation hand it the vault's keys.** At a rotation
@@ -352,7 +354,8 @@ attestations on the GitHub release.
   other than your own, and what this build deliberately does not implement.
 - This changelog, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
-[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.2
 [0.6.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.1
 [0.6.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.0
 [0.5.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.5.1

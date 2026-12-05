@@ -27,19 +27,28 @@ format's version changes only when its bytes do.
 | Token string ([formats.md#2.4](formats.md#2.4)) | prefix | `gvt1_` | `gvt1_` |
 | Key derivations ([keys.md#2](keys.md#2)) | HKDF salt | `galata-vault/v1` | `galata-vault/v1` |
 | Framed inputs ([keys.md#3](keys.md#3)) | label prefix | `gv/v1/` | `gv/v1/` |
-| Generation descriptor ([records.md#1](records.md#1)) | version byte | 1 | 1 |
-| Bundle ([records.md#2](records.md#2)) | version byte | 1 | 1 |
+| Generation descriptor ([records.md#1](records.md#1)) | version byte | 1 (classical), 2 (hybrid) | 1, 2 |
+| Bundle ([records.md#2](records.md#2)) | version byte | 1 (classical), 2 (hybrid) | 1, 2 |
 | Record envelope ([records.md#3](records.md#3)) | version byte | 1 | 1 |
-| Children record ([records.md#5](records.md#5)) | `v` | 1 | 1 |
+| Children record ([records.md#5](records.md#5)) | `v` | 1 (classical), 2 (hybrid) | 1, 2 |
 | Kit ([records.md#6](records.md#6)) | `v` | 1 | 1 |
 | Audit row ([audit.md#4](audit.md#4)) | `v` | 1 | 1 |
 | Request signature ([signatures.md#2](signatures.md#2)) | `GV-Sig v=` | 1 | 1 |
-| Value ciphertext ([records.md#3](records.md#3)) | age header | `age-encryption.org/v1` | age v1 |
+| Value ciphertext ([records.md#3](records.md#3)) | age header | `age-encryption.org/v1` | age v1, with an X25519 recipient (classical) or an `mlkem768x25519` recipient (hybrid) |
 | HTTP API ([http-api.md#1](http-api.md#1)) | path prefix | `/v1` | `/v1` |
 | Capabilities ([http-api.md#6](http-api.md#6)) | `protocols` | `["1"]` | a server listing `"1"`; a document without the field is read as `["1"]` |
 
-A server advertises the format versions it implements in its capabilities
-(`formats`, [http-api.md#6](http-api.md#6)).
+Versions 1 and 2 of the descriptor, the bundle and the children record are
+both current. Version 2 is not a replacement written from now on: it is the
+hybrid form ([records.md#1.5](records.md#1.5)), and which one a vault's
+records carry follows from its generation's descriptor. A release writes
+version 2 for every vault it creates and for every rotation on a server that
+accepts it, and keeps reading and writing version 1 for a vault that is
+still classical. A vault whose descriptor is version 2 never returns to
+version 1 ([records.md#1.3](records.md#1.3)).
+
+A server advertises the newest format versions it implements in its
+capabilities (`formats`, [http-api.md#6](http-api.md#6)).
 
 Any change to bytes that a test vector covers MUST come with a new value of
 that format's marker ([README.md#7](README.md#7)). CI regenerates the

@@ -20,7 +20,7 @@ fn assert_passes(report: &gv_conformance::Report, skipped: &[&str]) {
         let skip = matches!(verdict, Verdict::Skip(_));
         assert_eq!(skip, skipped.contains(&case.id), "{lines}");
     }
-    assert_eq!(report.results.len(), 18, "{lines}");
+    assert_eq!(report.results.len(), 22, "{lines}");
 }
 
 #[cfg(feature = "embedded")]

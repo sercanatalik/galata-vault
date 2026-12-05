@@ -52,7 +52,7 @@ homepage = "https://sercanatalik.github.io/galata-vault/"
 # transport (the `mcp` feature does; the SDK forwards it as its own default feature).
 galata-vault = { version = "0.6.2", path = "crates/galata-vault" }
 
-age = "0.12"
+age = "=0.13.0"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }

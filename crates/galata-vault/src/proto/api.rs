@@ -23,9 +23,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::proto::audit::{Actor, AuditRow, ChainHead, RowStop};
+use crate::proto::children::ChildrenBlob;
 use crate::proto::descriptor::SignedDescriptor;
 use crate::proto::frame::{frame, label};
-use crate::proto::ids::{B64, Hash32, Key32, NameHmac, Sig64, TokenId, VaultId};
+use crate::proto::ids::{B64, Hash32, KemPub, Key32, NameHmac, Sig64, TokenId, VaultId};
 use crate::proto::integrity::{IntegrityError, verify_ed25519};
 use crate::proto::tolerant::{Tolerant, Vocabulary};
 
@@ -36,6 +37,9 @@ pub const PROTOCOL: &str = "1";
 
 /// The bundle plaintext's version byte (`docs/spec/records.md#2`).
 pub const BUNDLE_VERSION: u8 = 1;
+/// The hybrid bundle: the same plaintext, sealed to an ML-KEM-768 + X25519
+/// key as an age file.
+pub const BUNDLE_VERSION_HYBRID: u8 = 2;
 
 // ---------------------------------------------------------------- scopes
 
@@ -282,6 +286,89 @@ pub fn verify_token_record(
     )
 }
 
+/// What the owner signs for a token's hybrid key: its scope and the hash of
+/// the key its bundle is sealed to in a hybrid generation. The hybrid
+/// counterpart of [`token_record_signing_input`], under its own label.
+pub fn token_kem_record_signing_input(
+    vault_id: &VaultId,
+    token_id: &TokenId,
+    scope_code: u8,
+    kem_pub: &KemPub,
+) -> Vec<u8> {
+    frame(
+        label::TOKEN_KEM_RECORD,
+        &[&vault_id.0, &token_id.0, &[scope_code], &kem_pub.hash().0],
+    )
+}
+
+/// Check the owner's signature over a token's hybrid key record.
+pub fn verify_token_kem_record(
+    owner_sign_pub: &Key32,
+    vault_id: &VaultId,
+    token_id: &TokenId,
+    scope_code: u8,
+    kem_pub: &KemPub,
+    sig: &Sig64,
+) -> Result<(), IntegrityError> {
+    verify_ed25519(
+        owner_sign_pub,
+        &token_kem_record_signing_input(vault_id, token_id, scope_code, kem_pub),
+        sig,
+        "token hybrid key record",
+    )
+}
+
+/// What a token holder's proof authenticates: the hybrid key it registers,
+/// for this vault, token and generation. The MAC key comes from the keys in
+/// the token's bundle for that generation, which the server never holds.
+pub fn token_kem_proof_message(
+    vault_id: &VaultId,
+    token_id: &TokenId,
+    generation: u32,
+    kem_pub: &KemPub,
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(16 + 16 + 4 + 32);
+    m.extend_from_slice(&vault_id.0);
+    m.extend_from_slice(&token_id.0);
+    m.extend_from_slice(&generation.to_be_bytes());
+    m.extend_from_slice(&kem_pub.hash().0);
+    m
+}
+
+/// A token holder's proof that a hybrid key is its own
+/// ([`token_kem_proof_message`]), and the generation whose bundle keyed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct KemProof {
+    pub generation: u32,
+    /// HMAC-SHA256 under the bundle-derived key.
+    pub mac: Hash32,
+}
+
+impl KemProof {
+    pub fn new(generation: u32, mac: Hash32) -> KemProof {
+        KemProof { generation, mac }
+    }
+}
+
+/// `PUT /v1/tokens/self/kem`, token-signed: a token registers the hybrid key
+/// its bundle is to be sealed to when the vault becomes hybrid. Accepted
+/// once: a token that has an owner-signed hybrid key record, or a proof for
+/// the current generation, cannot replace its key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RegisterTokenKemRequest {
+    pub kem_pub: KemPub,
+    pub proof: KemProof,
+}
+
+impl RegisterTokenKemRequest {
+    pub fn new(kem_pub: KemPub, proof: KemProof) -> RegisterTokenKemRequest {
+        RegisterTokenKemRequest { kem_pub, proof }
+    }
+}
+
 // ---------------------------------------------------------------- vaults
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,12 +595,22 @@ pub struct Formats {
 }
 
 impl Formats {
-    /// What this build writes.
+    /// Whether a server advertising these accepts hybrid generations: the
+    /// hybrid descriptor, bundles and children record together.
+    pub fn hybrid(&self) -> bool {
+        self.descriptor >= crate::proto::descriptor::DESCRIPTOR_VERSION_HYBRID as u32
+            && self.bundle >= BUNDLE_VERSION_HYBRID as u32
+            && self.children >= crate::proto::children::CHILDREN_RECORD_VERSION_HYBRID
+    }
+
+    /// The newest version of each format this build reads and writes. For
+    /// the descriptor, the bundle and the children record that is the
+    /// hybrid version; the classical one before it is still accepted.
     pub const CURRENT: Formats = Formats {
-        descriptor: crate::proto::descriptor::DESCRIPTOR_VERSION as u32,
-        bundle: BUNDLE_VERSION as u32,
+        descriptor: crate::proto::descriptor::DESCRIPTOR_VERSION_HYBRID as u32,
+        bundle: BUNDLE_VERSION_HYBRID as u32,
         envelope: crate::proto::record::ENVELOPE_VERSION as u32,
-        children: crate::proto::children::CHILDREN_RECORD_VERSION,
+        children: crate::proto::children::CHILDREN_RECORD_VERSION_HYBRID,
         audit_row: crate::proto::audit::ROW_FORMAT as u32,
         request_signature: 1,
         token_record: 1,
@@ -555,7 +652,9 @@ impl Default for Limits {
             max_names: 200,
             max_value_bytes: 16 * 1024,
             max_versions: 20,
-            max_vault_bytes: 4 * 1024 * 1024,
+            // Room for a full vault of hybrid ciphertext: every version
+            // carries about 1.5 kB of seal, whatever its value's size.
+            max_vault_bytes: 16 * 1024 * 1024,
             max_tokens: 128,
             max_configs: 64,
             max_config_bytes: 256 * 1024,
@@ -594,7 +693,10 @@ impl Limits {
     ///
     /// Counted:
     /// - the stored ciphertext `max_vault_bytes` covers (names and values),
-    ///   as unpadded base64;
+    ///   as unpadded base64, and a hybrid seal more for every retained
+    ///   version: the rotation that makes a vault hybrid reseals each value
+    ///   that much larger than it is stored, and rotation is not held to
+    ///   the byte quota;
     /// - per retained secret and config version: two hex name indexes, the
     ///   version and write time, a longest-name ciphertext, the record
     ///   signature and the JSON framing;
@@ -610,22 +712,26 @@ impl Limits {
         const DIGITS: u64 = 20; // a u64 or i64 in decimal
         const NAME_CT: u64 = 24 + 256 + 16; // nonce, longest name, tag
         const SIG: u64 = 86; // a Sig64, unpadded base64
-        const BUNDLE: u64 = 48 + 198; // sealed-box overhead, largest bundle plaintext
-        const DESCRIPTOR: u64 = 189;
+        // What sealing to a hybrid key adds: the age header with its
+        // 1120-byte encapsulation and a grease stanza, the MAC line, the
+        // payload nonce and tag come to under 1900 bytes.
+        const HYBRID_SEAL: u64 = 2048;
+        const BUNDLE: u64 = HYBRID_SEAL + 198; // a hybrid seal, largest bundle plaintext
+        const DESCRIPTOR: u64 = crate::proto::descriptor::DESCRIPTOR_LEN_HYBRID as u64;
         // {"old_name_hmac":"","version":,"name_hmac":"","name_ct":"","value_ct":"","written_at":,"sig":""},
         // is 97 bytes; the rest covers per-item base64 rounding.
         const VERSION_FRAME: u64 = 104;
-        // {"token_id":"","bundle":{"sealed":"","sig":""},"record_sig":""},
-        // with the record's own signature counted below.
-        const TOKEN_FRAME: u64 = 72;
+        // {"token_id":"","bundle":{"sealed":"","sig":""},"record_sig":"","kem_record_sig":""},
+        // with the records' own signatures counted below.
+        const TOKEN_FRAME: u64 = 92;
         const MARGIN: u64 = 4096;
 
         let versions = u64::from(self.max_names) * u64::from(self.max_versions)
             + u64::from(self.max_configs) * u64::from(self.max_config_versions);
         let tokens = u64::from(self.max_tokens);
-        let total = b64(self.max_vault_bytes)
+        let total = b64(self.max_vault_bytes + versions * HYBRID_SEAL)
             + versions * (2 * INDEX_HEX + 2 * DIGITS + b64(NAME_CT) + SIG + VERSION_FRAME)
-            + tokens * (TOKEN_HEX + b64(BUNDLE) + 2 * SIG + TOKEN_FRAME)
+            + tokens * (TOKEN_HEX + b64(BUNDLE) + 3 * SIG + TOKEN_FRAME)
             + tokens * (TOKEN_HEX + 3)
             + b64(DESCRIPTOR)
             + SIG
@@ -654,6 +760,18 @@ pub struct TokenSummary {
     /// word for such a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_sig: Option<Sig64>,
+    /// The token's hybrid key, if it has one on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_pub: Option<KemPub>,
+    /// The owner's signature over this token's scope and `kem_pub`
+    /// ([`token_kem_record_signing_input`]): present for a token minted in a
+    /// hybrid vault, or adopted by an upgrade rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_record_sig: Option<Sig64>,
+    /// The holder's own proof for `kem_pub`, for a token the owner has not
+    /// signed a hybrid key record for yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_proof: Option<KemProof>,
 }
 
 impl TokenSummary {
@@ -673,12 +791,38 @@ impl TokenSummary {
             box_pub,
             allow_list,
             record_sig: None,
+            kem_pub: None,
+            kem_record_sig: None,
+            kem_proof: None,
         }
     }
 
     pub fn with_record(mut self, record_sig: Option<Sig64>) -> TokenSummary {
         self.record_sig = record_sig;
         self
+    }
+
+    /// The same entry with the token's hybrid key and what vouches for it.
+    pub fn with_kem(
+        mut self,
+        kem_pub: Option<KemPub>,
+        kem_record_sig: Option<Sig64>,
+        kem_proof: Option<KemProof>,
+    ) -> TokenSummary {
+        self.kem_pub = kem_pub;
+        self.kem_record_sig = kem_record_sig;
+        self.kem_proof = kem_proof;
+        self
+    }
+
+    /// Whether the entry says this token can follow the vault to a hybrid
+    /// generation: a hybrid key the owner signed for, or one with its
+    /// holder's proof for generation `generation`. What the server lists,
+    /// for display; the owner verifies either before sealing anything.
+    pub fn hybrid_ready(&self, generation: u32) -> bool {
+        self.kem_pub.is_some()
+            && (self.kem_record_sig.is_some()
+                || self.kem_proof.is_some_and(|p| p.generation == generation))
     }
 }
 
@@ -777,9 +921,20 @@ pub struct RotationRequest {
     pub configs: Vec<RotatedVersion>,
     pub tokens: Vec<ResealedBundle>,
     pub revoke: Vec<TokenId>,
+    /// The children record resealed in the same step: a rotation that makes
+    /// a vault hybrid carries it, so no child key stays sealed under X25519
+    /// alone. Its version is the stored record's plus one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<ChildrenBlob>,
 }
 
 impl RotationRequest {
+    /// The same batch, replacing the children record in the same step.
+    pub fn with_children(mut self, children: Option<ChildrenBlob>) -> RotationRequest {
+        self.children = children;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         from_generation: u32,
@@ -800,6 +955,7 @@ impl RotationRequest {
             configs,
             tokens,
             revoke,
+            children: None,
         }
     }
 }
@@ -853,6 +1009,12 @@ pub struct ResealedBundle {
     /// box key and keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_sig: Option<Sig64>,
+    /// The owner's hybrid key record for this token, signed in a rotation
+    /// that made the vault hybrid after the owner checked the holder's
+    /// proof. The server checks it against the token's stored scope and
+    /// hybrid key and keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_record_sig: Option<Sig64>,
 }
 
 impl ResealedBundle {
@@ -861,7 +1023,13 @@ impl ResealedBundle {
             token_id,
             bundle,
             record_sig: None,
+            kem_record_sig: None,
         }
+    }
+
+    pub fn with_kem_record(mut self, kem_record_sig: Option<Sig64>) -> ResealedBundle {
+        self.kem_record_sig = kem_record_sig;
+        self
     }
 
     pub fn with_record(mut self, record_sig: Option<Sig64>) -> ResealedBundle {
@@ -934,9 +1102,25 @@ pub struct RegisterTokenRequest {
     /// predate them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_sig: Option<Sig64>,
+    /// The token's hybrid key: what its bundle is sealed to in a hybrid
+    /// generation. Required when the vault's current generation is hybrid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_pub: Option<KemPub>,
+    /// The owner's signature over the token's scope and `kem_pub`
+    /// ([`token_kem_record_signing_input`]). Sent with `kem_pub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_record_sig: Option<Sig64>,
 }
 
 impl RegisterTokenRequest {
+    /// The same registration with the token's hybrid key and the owner's
+    /// record of it.
+    pub fn with_kem(mut self, kem_pub: KemPub, kem_record_sig: Sig64) -> RegisterTokenRequest {
+        self.kem_pub = Some(kem_pub);
+        self.kem_record_sig = Some(kem_record_sig);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         token_id: TokenId,
@@ -958,6 +1142,8 @@ impl RegisterTokenRequest {
             generation,
             bundle,
             record_sig: None,
+            kem_pub: None,
+            kem_record_sig: None,
         }
     }
 
@@ -998,9 +1184,20 @@ pub struct TokenSelf {
     pub owner_sign_pub: Key32,
     pub descriptor: SignedDescriptor,
     pub bundle: SignedBundle,
+    /// Whether the server holds a hybrid key for this token that still
+    /// counts: one the owner signed for, or one with a proof for the current
+    /// generation. A holder that reads `false` in a classical vault
+    /// registers its key.
+    #[serde(default)]
+    pub kem_registered: bool,
 }
 
 impl TokenSelf {
+    pub fn with_kem_registered(mut self, kem_registered: bool) -> TokenSelf {
+        self.kem_registered = kem_registered;
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         token_id: TokenId,
@@ -1021,6 +1218,7 @@ impl TokenSelf {
             owner_sign_pub,
             descriptor,
             bundle,
+            kem_registered: false,
         }
     }
 }
@@ -1573,7 +1771,8 @@ mod tests {
         };
         let versions = (limits.max_names * limits.max_versions
             + limits.max_configs * limits.max_config_versions) as usize;
-        let value_len = limits.max_vault_bytes as usize / versions;
+        // Stored to the quota, and resealed to a hybrid key on the way.
+        let value_len = limits.max_vault_bytes as usize / versions + 2048;
         let version = |_| RotatedVersion {
             old_name_hmac: NameHmac([0xff; 32]),
             version: u64::MAX,
@@ -1584,7 +1783,7 @@ mod tests {
             sig: Sig64([0x11; 64]),
         };
         let bundle = || SignedBundle {
-            sealed: B64(vec![2; 48 + 198]),
+            sealed: B64(vec![2; 2048 + 198]),
             sig: Sig64([0x22; 64]),
         };
         let secret_count = (limits.max_names * limits.max_versions) as usize;
@@ -1593,7 +1792,7 @@ mod tests {
             from_generation: u32::MAX,
             from_revision: u64::MAX,
             descriptor: SignedDescriptor {
-                descriptor: B64(vec![3; 189]),
+                descriptor: B64(vec![3; crate::proto::descriptor::DESCRIPTOR_LEN_HYBRID]),
                 sig: Sig64([0x33; 64]),
             },
             owner_bundle: bundle(),
@@ -1604,14 +1803,21 @@ mod tests {
                     token_id: TokenId([0xaa; 16]),
                     bundle: bundle(),
                     record_sig: Some(Sig64([0x44; 64])),
+                    kem_record_sig: Some(Sig64([0x55; 64])),
                 })
                 .collect(),
             revoke: vec![TokenId([0xbb; 16]); limits.max_tokens as usize],
+            children: None,
         };
         let len = serde_json::to_vec(&request).unwrap().len();
         let bound = limits.max_rotation_body();
         assert!(len <= bound, "{len} > {bound}");
         assert!(bound < len + 8 * 1024, "{bound} is loose against {len}");
+        // The defaults hold a vault that is full by count once it is hybrid.
+        let d = Limits::default();
+        let full = u64::from(d.max_names) * u64::from(d.max_versions)
+            + u64::from(d.max_configs) * u64::from(d.max_config_versions);
+        assert!(full * 2048 < d.max_vault_bytes);
     }
 
     #[test]

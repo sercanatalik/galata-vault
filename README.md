@@ -187,6 +187,30 @@ That claim is about `gv-server`. `gv-web`, the optional hosted UI below, is
 a different process: it holds owner keys, and while someone has it unsealed
 it can decrypt.
 
+### Post-quantum encryption
+
+New vaults are hybrid post-quantum: values, config documents, key bundles,
+the children record and rekeyed child keys are encrypted to ML-KEM-768
+combined with X25519 (age's `mlkem768x25519` recipient), so a copy of the
+ciphertext taken today does not open when X25519 is broken. `gv rotate`
+upgrades an older vault, and `gv status` says which kind a vault is. An
+upgraded vault does not go back.
+
+What this does not cover:
+
+- **Signatures.** Descriptors, records, token records and request
+  signatures are Ed25519. A quantum computer that exists at the time of an
+  attack can forge them.
+- **The connection.** TLS to the server, and the tailnet under the hosted
+  UI, are whatever your deployment negotiates.
+- **Ciphertext copied before the upgrade.** A rotation re-encrypts what the
+  server holds; it cannot reach a copy already taken from the server or a
+  backup. Change any secret that has to outlive X25519.
+
+[docs/guide.md](docs/guide.md#upgrading-a-vault-to-hybrid-post-quantum-encryption)
+walks through the upgrade, and the
+[threat model](docs/threat-model.md) has the rows.
+
 ### `gv-web`: the UI on a host you run
 
 ![The Apps page of gv-web: a host named demo is waiting with the code
@@ -259,7 +283,11 @@ GV_SERVER=https://vault.example-tailnet.ts.net GV_TOKEN_FILE=/etc/datawatch/vaul
 ```
 
 - The token is shown in no page, held in no file of the UI host, and printed
-  nowhere. Only the host that asked can decrypt it.
+  nowhere. Only the host that asked can decrypt it: the key it makes for the
+  request is a hybrid post-quantum one.
+- Both sides must be the same enrolment version. `gv enroll` and `gv-web`
+  now speak `gv-enroll v2`; an older `gv` or `gv-web` on either side is
+  refused with a message naming the release to update to.
 - You decide what it gets. The host sends only its name and a public key;
   the environment, scope, names and lifetime are chosen on the Apps page and
   restated before the passphrase.
@@ -294,7 +322,7 @@ it asked for and no more.
 | `server_core` | `server-core` | the server's rules, with no HTTP, async or decryption code |
 | `server` | `server` | the HTTP API, an axum shell over the core |
 | `cli` | `cli`, `ui` | `gv` and `gv ui`, and a library another binary can brand and extend |
-| `enroll` | `cli` | the `gv-enroll v1` exchange between `gv enroll` and `gv-web` |
+| `enroll` | `cli` | the `gv-enroll v2` exchange between `gv enroll` and `gv-web` |
 | `browser` | `ui`, `web` | the pages and assets `gv ui` and `gv-web` share |
 | `web` | `web` | the hosted UI, `gv-web`: it links the SDK, so it can decrypt |
 | `mcp` | `mcp` | the metadata-only MCP server |

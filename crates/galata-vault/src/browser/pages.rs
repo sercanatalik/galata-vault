@@ -574,13 +574,32 @@ fn hosted_overlays(bin: &str) -> Markup {
     }
 }
 
+/// What a rotation from the interface reports.
+pub fn rotated_message(env: &str, rotated: &crate::owner::Rotated) -> String {
+    let mut message = format!("rotated {env} to generation {}", rotated.generation);
+    if rotated.upgraded {
+        message.push_str(
+            "; it is now hybrid post-quantum. What was written before was encrypted under \
+             X25519 alone: change any secret that must stay private if a copy of that \
+             ciphertext is ever broken",
+        );
+    }
+    message
+}
+
 pub fn env_head(env: &str, status: Option<&VaultStatus>, actions: Markup) -> Markup {
     html! {
         div.ch {
             div.ct.mono { (env) }
             div.cd {
                 @if let Some(s) = status {
-                    "generation " (s.generation) " · " (s.bytes_used) " of " (s.limits.max_vault_bytes) " bytes"
+                    "generation " (s.generation) " · "
+                    @if s.descriptor.claims_hybrid() {
+                        span title="values, bundles and child keys are encrypted to ML-KEM-768 with X25519" { "hybrid post-quantum" }
+                    } @else {
+                        span title="encrypted to X25519 alone; rotating this environment adds ML-KEM-768" { "X25519, not post-quantum" }
+                    }
+                    " · " (s.bytes_used) " of " (s.limits.max_vault_bytes) " bytes"
                     @if let Some(at) = s.expires_at {
                         " · expires " (fmt_time(at)) " unless used"
                     }
@@ -811,7 +830,12 @@ pub fn tokens(f: &Frame, env: &str, rows: &[TokenRow], status: Option<&VaultStat
                     @let id = t.id.to_string();
                     div.trow {
                         div.mono.b title=(id) { (&id[..8.min(id.len())]) }
-                        div { span.badge.secondary { (t.scope.to_string()) } }
+                        div {
+                            span.badge.secondary { (t.scope.to_string()) }
+                            @if !t.hybrid_ready {
+                                " " span.badge.secondary title="its holder has not registered a hybrid key: it stops the rotation that makes this environment hybrid until the application has started once on a current release" { "no hybrid key" }
+                            }
+                        }
                         div.muted[!t.scope.get().is_some_and(Scope::bundle_holds_vault_key)] { (decrypts_any(&t.scope)) }
                         div.muted {
                             @match &t.only { Some(l) => { (l.join(", ")) } None => { "—" } }

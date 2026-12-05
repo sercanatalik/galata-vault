@@ -11,7 +11,7 @@ use crate::proto::tolerant::Tolerant;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
-use crate::seal::Unsigned;
+use crate::seal::{NotReady, Unsigned};
 use crate::token::Vault;
 use crate::vault::{Handle, Rotated};
 
@@ -61,6 +61,10 @@ pub struct TokenInfo {
     /// and box key. Whether the owner signed it is checked at rotation, by
     /// the owner; a token without one cannot be checked at all.
     pub signed: bool,
+    /// Whether the server's entry carries a hybrid key for this token that
+    /// the owner signed for or its holder proved: what a rotation to a
+    /// hybrid generation needs. Always true in a hybrid vault.
+    pub hybrid_ready: bool,
 }
 
 /// A token just minted. The token string is shown once, through
@@ -202,6 +206,7 @@ impl Environment {
     /// allow-list names decrypted.
     pub fn tokens(&self) -> Result<Vec<TokenInfo>, Error> {
         let tokens = self.visible_tokens()?.to_vec();
+        let generation = self.status.generation;
         let names: std::collections::HashMap<_, _> = self
             .handle()
             .list()?
@@ -211,6 +216,7 @@ impl Environment {
         Ok(tokens
             .into_iter()
             .map(|t| TokenInfo {
+                hybrid_ready: t.hybrid_ready(generation),
                 id: t.token_id,
                 scope: t.scope,
                 created_at: t.created_at,
@@ -267,7 +273,7 @@ impl Environment {
             .ok_or_else(|| Error::not_found(format!("{} has no token {id}", self.path)))?;
         let h = self.handle();
         if rotate {
-            let generation = h.rotate(&[*id])?;
+            let generation = h.rotate_to_revoke(&[*id])?.generation;
             return Ok(Revocation {
                 scope,
                 rotated_to: Some(generation),
@@ -307,5 +313,17 @@ impl Environment {
     /// and sign a record for it.
     pub fn rotate_with(&self, unsigned: Unsigned) -> Result<Rotated, Error> {
         self.handle().rotate_with(&[], unsigned)
+    }
+
+    /// [`Environment::rotate_with`], with a decision as well for tokens
+    /// that cannot follow the vault to a hybrid generation: stop and name
+    /// them, or revoke them in the rotation.
+    pub fn rotate_plan(&self, unsigned: Unsigned, not_ready: NotReady) -> Result<Rotated, Error> {
+        self.handle().rotate_plan(&[], unsigned, not_ready)
+    }
+
+    /// Whether the vault's current generation is hybrid post-quantum.
+    pub fn is_hybrid(&self) -> bool {
+        self.handle().is_hybrid()
     }
 }

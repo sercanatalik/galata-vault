@@ -30,10 +30,10 @@ proptest! {
         sig64[..32].copy_from_slice(&sig);
         let signed = SignedBundle::new(B64(bytes.clone()), Sig64(sig64));
         let owner = NodeKey::from_bytes(Zeroizing::new([3; 32])).owner();
-        let _ = token().open_bundle(&signed, &owner.sign_pub(), Scope::Read, 1);
-        let _ = owner.open_own_bundle(&signed, 1);
-        let _ = owner.open_child_key(&bytes);
-        let _ = owner.open_children(&ChildrenBlob::new(1, B64(bytes), Sig64(sig64)));
+        let _ = token().open_bundle(&signed, &owner.sign_pub(), Scope::Read, 1, false);
+        let _ = owner.open_own_bundle(&signed, 1, false);
+        let _ = owner.open_child_key(&bytes, false);
+        let _ = owner.open_children(&ChildrenBlob::new(1, B64(bytes), Sig64(sig64)), false);
     }
 
     #[test]

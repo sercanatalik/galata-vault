@@ -508,7 +508,7 @@ impl Harness {
             ttl_secs,
             None,
             v.full.generation,
-            seal_for_scope(&v.owner, &t.box_pub(), &t.id(), scope, &v.full).unwrap(),
+            seal_for_scope(&v.owner, &t.box_pub().into(), &t.id(), scope, &v.full).unwrap(),
         )
         .with_record(
             v.owner
@@ -553,6 +553,7 @@ impl Harness {
                 &me.owner_sign_pub,
                 me.scope.get().unwrap(),
                 d.generation,
+                false,
             )
             .unwrap();
         (me, d, bundle)

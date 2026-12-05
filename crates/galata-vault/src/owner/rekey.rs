@@ -269,14 +269,15 @@ impl Owner {
                 };
                 let child_key = match &entry.mode {
                     ChildMode::Derived => key.child(&entry.seg),
-                    ChildMode::Sealed { key_ct } => {
-                        key.owner().open_child_key(&key_ct.0).map_err(|e| {
+                    ChildMode::Sealed { key_ct } => key
+                        .owner()
+                        .open_child_key(&key_ct.0, record.is_hybrid())
+                        .map_err(|e| {
                             Error::key(
                                 e,
                                 format!("{here}'s sealed entry for {} does not open", entry.seg),
                             )
-                        })?
-                    }
+                        })?,
                 };
                 queue.push_back((child, child_key));
             }
@@ -408,7 +409,7 @@ impl Owner {
                                     ChildMode::Derived => parent_key.child(&seg),
                                     ChildMode::Sealed { key_ct } => parent_key
                                         .owner()
-                                        .open_child_key(&key_ct.0)
+                                        .open_child_key(&key_ct.0, record.is_hybrid())
                                         .map_err(|e| {
                                             Error::key(
                                                 e,
@@ -641,7 +642,7 @@ impl Owner {
             if let Some(ChildMode::Sealed { key_ct }) = record.get(path.last()).map(|e| &e.mode)
                 && parent_key
                     .owner()
-                    .open_child_key(&key_ct.0)
+                    .open_child_key(&key_ct.0, record.is_hybrid())
                     .is_ok_and(|k| Some(&k.owner().vault_id()) == plan.new_ids.first())
             {
                 return Err(forward_only());

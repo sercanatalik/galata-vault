@@ -71,6 +71,7 @@ pub enum RouteId {
     Rotate,
     RegisterToken,
     TokenSelf,
+    TokenKem,
     ReportToken,
     RevokeToken,
     Audit,
@@ -148,6 +149,7 @@ pub const ROUTES: &[Route] = &[
     core("POST", "/v1/vault/rotations", Owner, RouteId::Rotate),
     core("POST", "/v1/tokens", Owner, RouteId::RegisterToken),
     core("GET", "/v1/tokens/self", Token, RouteId::TokenSelf),
+    core("PUT", "/v1/tokens/self/kem", Token, RouteId::TokenKem),
     core(
         "POST",
         "/v1/tokens/report",
@@ -309,6 +311,7 @@ pub(crate) fn dispatch(core: &Core, request: &CanonicalRequest<'_>) -> Answer {
         RouteId::Rotate => core.authed(request, |c| critical::rotate(core, c, request.body)),
         RouteId::RegisterToken => core.authed(request, |c| tokens::register(core, c, request.body)),
         RouteId::TokenSelf => core.authed(request, tokens::whoami),
+        RouteId::TokenKem => core.authed(request, |c| tokens::register_kem(core, c, request.body)),
         RouteId::ReportToken => critical::report(core, request.body),
         RouteId::RevokeToken => {
             core.authed(request, |c| critical::revoke(core, c, &param(arg(0))?))

@@ -89,6 +89,7 @@ fn verify_self(path: &EnvPath, token: &TokenKeys, me: &TokenSelf) -> anyhow::Res
             &me.owner_sign_pub,
             Scope::Meta,
             descriptor.generation,
+            descriptor.is_hybrid(),
         )
         .map_err(|e| match e {
             KeyError::Kind { .. } => anyhow::anyhow!(

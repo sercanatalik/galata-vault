@@ -198,6 +198,75 @@ one the server made up, that rotation gives the server the new keys. Compare
 the list with the tokens you know you minted before you use it. Either way, every token is signed from then
 on. Minting needs a server of 0.6.2 or later, which is what keeps the record.
 
+### Upgrading a vault to hybrid post-quantum encryption
+
+A vault is either classical, encrypted to X25519, or **hybrid**, encrypted
+to ML-KEM-768 combined with X25519. A hybrid vault's stored ciphertext does
+not open for someone who records it now and breaks X25519 later. Every vault
+this release creates is hybrid. A vault created earlier is upgraded by a
+rotation, in this order:
+
+1. **Update the server.** A server that predates hybrid vaults refuses
+   them, and `gv rotate` against it leaves the vault as it was and says so.
+   `gv init` and `gv env add` refuse to create a vault there at all.
+2. **Update every client, and start each application once.** A token's
+   bundle in a hybrid vault is sealed to a hybrid key derived from the
+   token it already holds; the token string does not change. A token minted
+   by this release has that key on record from the start. A token minted
+   earlier registers it the first time its holder opens the vault with an
+   updated `gv`, SDK or Python package, with a proof only that holder can
+   make.
+3. **See who is not ready.** `gv token ls` marks a token whose holder has
+   not registered with `no hybrid key`, and `gv status` counts them:
+
+   ```text
+   encryption   X25519 (not post-quantum; `gv rotate` upgrades it)
+   tokens       3 (1 with no hybrid key yet; see `gv token ls`)
+   ```
+
+4. **Rotate.**
+
+   ```sh
+   gv rotate                      # upgrades, or stops and names the tokens that are not ready
+   gv rotate --revoke-not-ready   # upgrades, revoking those tokens; mint new ones afterwards
+   ```
+
+   `gv rotate` seals the new generation only to hybrid keys it has checked,
+   so one token that has not registered stops it, with nothing sent. Start
+   that application on the updated release and rotate again, or leave it
+   behind with `--revoke-not-ready`. The flags for unsigned tokens above
+   apply as before. `gv token revoke <id> --rotate` does not wait: if a
+   surviving token is not ready, that rotation keeps the vault classical,
+   and a later `gv rotate` upgrades it.
+
+Afterwards `gv status` reads
+
+```text
+encryption   hybrid post-quantum (ML-KEM-768 with X25519)
+```
+
+and three things are worth knowing:
+
+- **It covers what is encrypted from now on.** The rotation re-encrypted
+  everything the server holds, the children record and any rekeyed child's
+  key included. It cannot reach a copy of the old ciphertext that someone
+  already took from the server or from a backup; `gv rotate` says so when
+  it upgrades. Change the secrets that have to outlive X25519.
+- **It does not go back.** A hybrid vault's next generation is always
+  hybrid; the server refuses a rotation that would return it to X25519
+  alone, and so does every client that has seen it hybrid.
+- **Older clients stop.** A `gv`, SDK or Python package from before this
+  release cannot read a hybrid vault's descriptor and refuses the vault:
+  `integrity check failed: the descriptor version is malformed` (the SDK's
+  code is `binding_mismatch`; the specification's name for it is
+  `unknown_version`). That is why step 2 comes before step 4.
+
+Each environment is its own vault and is rotated on its own: run `gv rotate`
+for each, parents included, since a parent's children record holds the keys
+of rekeyed children. Signatures stay Ed25519, and the connection to the
+server is your deployment's TLS; the
+[threat model](threat-model.md) lists what a hybrid vault does not cover.
+
 Tokens are checksummed (`gvt1_…`, 92 characters after the prefix, carrying
 the vault id), so a mistyped token is rejected before it reaches the server.
 Whoever holds a leaked token can revoke it without ever sending it:
@@ -268,7 +337,14 @@ It can also infer some things:
 Quotas keep every vault small, in every build:
 - secrets: 200 names, 16 KiB per value, 20 versions per name;
 - configs: 64 documents, 256 KiB each, 20 versions each;
-- 4 MiB per vault across secrets and configs, and 128 tokens.
+- 16 MiB per vault across secrets and configs, and 128 tokens.
+
+The byte quotas count ciphertext. In a hybrid vault every stored version
+carries about 1.5 kB of seal, whatever the size of its value, so a server
+whose configuration sets `max_vault_bytes` to the earlier default of 4 MiB
+should raise it before its vaults are rotated to hybrid: the rotation
+itself is never refused for size, but a vault left over its quota takes no
+new write until old versions are pruned.
 
 Every quota is configurable. Nothing the server returns is renderable in a
 browser. There is no proof of work, there are no rate limits and nothing
@@ -346,7 +422,12 @@ separate binary, and it changes what the host is trusted with: read
 - **You can create a project there.** Its recovery kit is handed to your
   browser once, before the project exists; store it, then confirm.
 - **Hosts enrol for their tokens** with `gv enroll` (above), approved on the
-  Apps page.
+  Apps page. The host's request key is hybrid post-quantum, and `gv enroll`
+  and `gv-web` must be of the same enrolment version: releases from 0.7.0
+  speak `gv-enroll v2` and refuse an older side, naming the release.
+- **It shows which kind a vault is.** An environment's header reads
+  `hybrid post-quantum` or `X25519, not post-quantum`, and a token whose
+  holder has not registered a hybrid key is marked `no hybrid key`.
 - **Exporting a key or a kit, and rekey, stay in the CLI**, as with `gv ui`.
 
 Setting it up is in [deploy/README.md](../deploy/README.md#on-a-tailnet).

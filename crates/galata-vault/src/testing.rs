@@ -35,6 +35,17 @@ impl RawVault {
         Handle::create(api, key, label)
     }
 
+    /// Create a classical (X25519) vault, as clients before hybrid vaults
+    /// did: what an upgrade starts from.
+    pub fn create_classical(api: &Api, key: &NodeKey, label: &str) -> Result<bool, Error> {
+        Handle::create_with_keys(api, key, label, &crate::keys::FullBundle::generate(1))
+    }
+
+    /// Whether the vault's current generation is hybrid.
+    pub fn is_hybrid(&self) -> bool {
+        self.0.is_hybrid()
+    }
+
     /// Open a vault as its owner.
     pub fn open_owner(api: &Api, key: &NodeKey, label: &str) -> Result<RawVault, Error> {
         Handle::open_owner(api, key, label).map(RawVault)
@@ -138,6 +149,17 @@ impl RawVault {
     /// Rotate, revoking `revoke` in the same step (owner only).
     pub fn rotate(&self, revoke: &[TokenId]) -> Result<u32, Error> {
         self.0.rotate(revoke)
+    }
+
+    /// Rotate, saying what to do with tokens that have no record or cannot
+    /// follow the vault to a hybrid generation.
+    pub fn rotate_plan(
+        &self,
+        revoke: &[TokenId],
+        unsigned: crate::seal::Unsigned,
+        not_ready: crate::seal::NotReady,
+    ) -> Result<crate::vault::Rotated, Error> {
+        self.0.rotate_plan(revoke, unsigned, not_ready)
     }
 
     /// Revoke without rotating.

@@ -1,7 +1,7 @@
 """The key schedule (keys.md): HKDF with the protocol framing, the key tree, owner
 keys and vault ids, token keys, and the name key's two derived keys."""
 
-from .. import proto
+from .. import mlkem, proto
 from ..prims import checked, derive, frame, seed, sha256
 
 
@@ -56,3 +56,22 @@ def build(f):
           {"name_key": name_key.hex()},
           outputs={"index_key": proto.name_index_key(name_key).hex(),
                    "enc_key": proto.name_enc_key(name_key).hex()})
+
+    # Hybrid keys (appended, so the cases above keep their ids).
+    for label, data in [
+        ("gv/v1/owner-kem", b""), ("gv/v1/token-kem", bytes(range(16))),
+        ("gv/v1/token-kem-proof", bytes(range(16))),
+    ]:
+        f.add("hkdf", "keys.md#2", f"HKDF-SHA256, salt galata-vault/v1, info {label} ‖ 0x00 ‖ data",
+              {"ikm": ikm.hex(), "label": label, "data": data.hex()},
+              outputs={"info": frame(label, data).hex(), "okm": derive(ikm, label, data).hex()})
+    for what, s in [("a fixed seed", seed("hybrid seed")), ("32 zero bytes", bytes(32))]:
+        f.add("kem_pub", "keys.md#3", f"the 1216-byte mlkem768x25519 public key of {what}",
+              {"seed": s.hex()}, outputs={"public": mlkem.xwing_pub(s).hex()})
+    f.add("owner_kem", "keys.md#5", "acme/prod's owner hybrid key: the seed and its public key",
+          {"owner_node_key": prod.node.hex()},
+          outputs={"kem_seed": prod.kem_seed.hex(), "kem_pub": prod.kem_pub.hex()})
+    t = proto.Token(bytes(range(16)), prod.vault_id, sha256(b"galata-vault test token secret"))
+    f.add("token_kem", "keys.md#6", "the first test token's hybrid key: the seed and its public key",
+          {"token_id": t.id.hex(), "vault_id": t.vault_id.hex(), "secret": t.secret.hex()},
+          outputs={"kem_seed": t.kem_seed.hex(), "kem_pub": t.kem_pub.hex()})

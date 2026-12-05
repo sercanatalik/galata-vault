@@ -28,12 +28,18 @@ pub use envelope::{
     ConfigFormat, EnvelopeContext, EnvelopeFault, MAX_NAME_LEN, Opened, OpenedConfig, open_config,
     open_value, seal_config, seal_value,
 };
-pub use keys::{config_public_key, new_config_keypair, new_vault_keypair, vault_public_key};
+pub use keys::{
+    config_public_key, new_config_keypair, new_hybrid_config_keypair, new_hybrid_vault_keypair,
+    new_vault_keypair, vault_public_key,
+};
 pub use record::{
     OpenedRecord, Writer, WrittenRecord, open_config_record, open_name, open_secret, verify_listed,
     verify_meta, verify_version,
 };
-pub use rotation::{Rotation, Unsigned, build_rotation, build_rotation_with};
+pub use rotation::{
+    NotReady, Rotation, RotationPlan, Unsigned, build_rotation, build_rotation_plan,
+    build_rotation_with,
+};
 
 use crate::keys::KeyError;
 use crate::proto::ids::TokenId;
@@ -53,6 +59,23 @@ fn unsigned_tokens(ids: &[TokenId]) -> String {
         ids.len(),
         if ids.len() == 1 { " has" } else { "s have" },
         if ids.len() == 1 { "it" } else { "them" },
+        if ids.len() == 1 { "it" } else { "them" },
+    )
+}
+
+fn tokens_not_ready(ids: &[TokenId]) -> String {
+    let list = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} token{} not registered a hybrid key ({list}), so {} bundle cannot be sealed for a \
+         hybrid vault; start each application once on this release and rotate again, or \
+         revoke {} in this rotation (on the command line: `rotate --revoke-not-ready`)",
+        ids.len(),
+        if ids.len() == 1 { " has" } else { "s have" },
+        if ids.len() == 1 { "its" } else { "their" },
         if ids.len() == 1 { "it" } else { "them" },
     )
 }
@@ -93,6 +116,18 @@ pub enum SealError {
          (its scope or its box key was changed); nothing was sealed to it"
     )]
     ForgedTokenRecord(TokenId),
+    /// A token's hybrid key in the server's list is not one its holder
+    /// proved: the proof was not made with the keys of that token's bundle.
+    /// Nothing was built or sent.
+    #[error(
+        "token {0}: the hybrid key the server lists for it was not proved by the token's \
+         holder (the key or the token's scope was changed); nothing was sealed to it"
+    )]
+    ForgedTokenKey(TokenId),
+    /// Tokens with no verified hybrid key, in a rotation that makes the
+    /// vault hybrid. Nothing was built or sent.
+    #[error("{}", tokens_not_ready(.0))]
+    TokensNotReady(Vec<TokenId>),
     /// Tokens the owner never signed a record for: registered before
     /// records existed, or stripped of theirs. Nothing was built or sent.
     #[error("{}", unsigned_tokens(.0))]

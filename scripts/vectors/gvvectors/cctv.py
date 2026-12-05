@@ -45,6 +45,15 @@ def bech32_decode(text: str) -> tuple[str, bytes]:
     return hrp, bytes(out)
 
 
+def _identity(text: str) -> tuple[str, bytes]:
+    """An identity string as its kind and its 32 bytes."""
+    hrp, data = bech32_decode(text)
+    kinds = {"age-secret-key-": age.X25519, "age-secret-key-pq-": age.HYBRID}
+    if hrp not in kinds or len(data) != 32:
+        raise SystemExit(f"CCTV: an identity this generator does not read: {hrp}")
+    return kinds[hrp], data
+
+
 def parse(path: pathlib.Path):
     raw = path.read_bytes()
     head, _, body = raw.partition(b"\n\n")
@@ -68,16 +77,16 @@ def run(directory: pathlib.Path) -> tuple[int, dict[str, int]]:
         fields, body = parse(path)
         assert "armored" not in fields and "passphrase" not in fields, path.name
         expect = fields["expect"][0]
-        identities = [bech32_decode(i)[1] for i in fields.get("identity", [])]
+        identities = [_identity(i) for i in fields.get("identity", [])]
         got, released = "success", b""
         try:
             if not identities:
                 age.parse_header(body)
                 raise age.NoMatch("no identity")
             last: age.AgeError | None = None
-            for identity in identities:
+            for kind, identity in identities:
                 try:
-                    released = age.decrypt(body, identity)
+                    released = age.decrypt(body, identity, kind)
                     last = None
                     break
                 except age.NoMatch as e:

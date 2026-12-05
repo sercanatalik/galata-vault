@@ -479,8 +479,13 @@ mod tests {
         let mut desk = Desk::new(DeskLimits::default());
         let key = HostKey::generate();
         let mut other = ask("app", &key);
-        other.v = "gv-enroll v2".into();
-        assert!(matches!(desk.request(&other, "a"), Err(Refused::Bad(_))));
+        // A host on a release before the hybrid exchange: refused, and
+        // told which release to update to.
+        other.v = "gv-enroll v1".into();
+        match desk.request(&other, "a") {
+            Err(Refused::Bad(why)) => assert!(why.contains(crate::enroll::SINCE), "{why}"),
+            _ => panic!("a version 1 request was accepted"),
+        }
         assert!(matches!(
             desk.request(&ask("Not A Name", &key), "a"),
             Err(Refused::Bad(_))

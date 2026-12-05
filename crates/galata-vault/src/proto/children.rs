@@ -24,6 +24,9 @@ use crate::proto::path::Segment;
 /// Secret names starting with this are reserved; users cannot create them.
 pub const RESERVED_PREFIX: &str = "gv:";
 pub const CHILDREN_RECORD_VERSION: u32 = 1;
+/// The hybrid children record: sealed to the owner's hybrid key, and every
+/// `key_ct` in it too.
+pub const CHILDREN_RECORD_VERSION_HYBRID: u32 = 2;
 
 pub fn is_reserved_name(name: &str) -> bool {
     name.starts_with(RESERVED_PREFIX)
@@ -92,10 +95,33 @@ impl ChildrenRecord {
         }
     }
 
+    /// An empty record for a hybrid vault.
+    pub fn new_hybrid() -> ChildrenRecord {
+        ChildrenRecord {
+            v: CHILDREN_RECORD_VERSION_HYBRID,
+            children: Vec::new(),
+        }
+    }
+
+    /// An empty record of the kind a vault is.
+    pub fn new_for(hybrid: bool) -> ChildrenRecord {
+        if hybrid {
+            ChildrenRecord::new_hybrid()
+        } else {
+            ChildrenRecord::new()
+        }
+    }
+
+    /// Whether the record, and every child key in it, is sealed to the
+    /// owner's hybrid key.
+    pub fn is_hybrid(&self) -> bool {
+        self.v == CHILDREN_RECORD_VERSION_HYBRID
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<ChildrenRecord, ChildrenError> {
         let mut record: ChildrenRecord =
             serde_json::from_slice(bytes).map_err(|e| ChildrenError::Json(e.to_string()))?;
-        if record.v != CHILDREN_RECORD_VERSION {
+        if record.v != CHILDREN_RECORD_VERSION && record.v != CHILDREN_RECORD_VERSION_HYBRID {
             return Err(ChildrenError::Version(record.v));
         }
         record.children.sort_by(|a, b| a.seg.cmp(&b.seg));
@@ -236,9 +262,18 @@ mod tests {
             Err(ChildrenError::Duplicate("a".into()))
         );
         assert_eq!(
-            ChildrenRecord::parse(br#"{"v":2,"children":[]}"#),
-            Err(ChildrenError::Version(2))
+            ChildrenRecord::parse(br#"{"v":3,"children":[]}"#),
+            Err(ChildrenError::Version(3))
         );
+        assert_eq!(
+            ChildrenRecord::parse(br#"{"v":0,"children":[]}"#),
+            Err(ChildrenError::Version(0))
+        );
+        // Version 2 is the hybrid record: the same entries, sealed to the
+        // owner's hybrid key.
+        let hybrid = ChildrenRecord::parse(br#"{"v":2,"children":[]}"#).unwrap();
+        assert!(hybrid.is_hybrid() && !ChildrenRecord::new().is_hybrid());
+        assert_eq!(hybrid, ChildrenRecord::new_hybrid());
         assert!(ChildrenRecord::parse(br#"{"v":1,"children":[],"server":"x"}"#).is_err());
         assert!(
             ChildrenRecord::parse(

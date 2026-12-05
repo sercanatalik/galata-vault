@@ -52,7 +52,7 @@ case "$VERB" in
 esac
 
 if ! out=$(python3 "$HERE/lib/response_types.py" "$ROOT"); then
-    echo "response types: a `proto` type outside the allow-list refuses unknown fields" >&2
+    echo "response types: a \`proto\` type outside the allow-list refuses unknown fields" >&2
     sed 's/^/  /' <<<"$out" >&2
     exit 1
 fi

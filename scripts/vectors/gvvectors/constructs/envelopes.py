@@ -113,3 +113,52 @@ def build(f):
               "DATABASE_URL", "unknown_version")
     open_case("plaintext where age is expected", "secret", VAULT_SK, b"postgres://u:p@h/db", "DATABASE_URL",
               "unknown_version")
+
+    # ---------------------------------------------------------- hybrid
+    # In a hybrid generation a value is an age v1 file to the generation's
+    # mlkem768x25519 key and to nothing else.
+    from .. import mlkem
+
+    hn = [0]
+
+    def hseal(seed_, plaintext):
+        hn[0] += 1
+        n = hn[0]
+        return age.encrypt_hybrid(mlkem.xwing_pub(seed_), plaintext, file_key=seed(f"hybrid age file key {n}")[:16],
+                                  eseed=seed(f"hybrid age m {n}") + seed(f"hybrid age x {n}"),
+                                  nonce=seed(f"hybrid age nonce {n}")[:16])
+
+    def hopen(desc, open_as, sk, ct, name, expect="success", outputs=None, hybrid=True):
+        f.add("open", "records.md#3.3", desc,
+              {"open_as": open_as, "secret_key": sk.hex(), "value_ct": ct.hex(), "vault_id": VAULT.hex(),
+               "generation": GEN, "version": VERSION, "written_at": AT, "name": name, "hybrid": hybrid},
+              expect, outputs)
+
+    pt = encoded("secret", b"DATABASE_URL", b"postgres://u:p@h/db")
+    hdb = hseal(VAULT_SK, pt)
+    assert age.decrypt(hdb, VAULT_SK, age.HYBRID) == pt
+    hopen("hybrid: a secret opens with the generation's hybrid key", "secret", VAULT_SK, hdb, "DATABASE_URL",
+          outputs={"body": b"postgres://u:p@h/db".hex(), "format": None})
+    hopen("hybrid: a secret larger than one 64 KiB STREAM chunk", "secret", VAULT_SK,
+          hseal(VAULT_SK, encoded("secret", b"BIG", big)), "BIG", outputs={"body": big.hex(), "format": None})
+    hopen("hybrid: a config opens byte for byte", "config", CONFIG_SK,
+          hseal(CONFIG_SK, encoded("config", b"app", toml, "toml")), "app",
+          outputs={"body": toml.hex(), "format": "toml"})
+    hopen("hybrid: sealed under another name", "secret", VAULT_SK,
+          hseal(VAULT_SK, encoded("secret", b"DATABASE_URI", b"v")), "DATABASE_URL", "name_mismatch")
+    hopen("hybrid: opened with the config key", "secret", CONFIG_SK, hdb, "DATABASE_URL", "decrypt_failed")
+    hopen("hybrid: a file to the X25519 key of the same seed", "secret", VAULT_SK, db, "DATABASE_URL",
+          "decrypt_failed")
+    hopen("a hybrid file opened in a classical generation", "secret", VAULT_SK, hdb, "DATABASE_URL",
+          "decrypt_failed", hybrid=False)
+    # The plant: one file key wrapped for the generation's hybrid key and
+    # for an X25519 key. The hybrid stanza is genuine and opens; the file is
+    # refused for the other one.
+    both = age.encrypt_both(mlkem.xwing_pub(VAULT_SK), x_pub(seed("planted x25519 key")), pt,
+                            file_key=seed("planted file key")[:16],
+                            eseed=seed("planted m") + seed("planted x"),
+                            ephemeral_secret=seed("planted esk"), nonce=seed("planted nonce")[:16])
+    assert age.decrypt(both, VAULT_SK, age.HYBRID) == pt
+    assert age.decrypt(both, seed("planted x25519 key")) == pt
+    hopen("hybrid: a file that also wraps its key for an X25519 recipient", "secret", VAULT_SK, both,
+          "DATABASE_URL", "decrypt_failed")

@@ -5,8 +5,9 @@
 //!                   ‖ written_at(8) ‖ name_len(2) ‖ name ‖ value
 //! config envelope = 3 ‖ kind(1) = 2 ‖ format(1) ‖ vault_id(16) ‖ generation(4)
 //!                   ‖ version(8) ‖ written_at(8) ‖ name_len(2) ‖ name ‖ body
-//! value_ct        = age v1, one X25519 recipient: the descriptor's vault_pub
-//!                   for a secret, config_pub for a config
+//! value_ct        = age v1, one recipient: the descriptor's vault_pub for a
+//!                   secret, config_pub for a config (X25519 in a classical
+//!                   generation, mlkem768x25519 in a hybrid one)
 //! ```
 //!
 //! The plaintext binds the same context the record signature binds (design
@@ -20,12 +21,12 @@
 
 use crate::keys::{ConfigSecret, VaultSecret};
 use crate::proto::api::AGE_HEADER;
-use crate::proto::ids::{Key32, VaultId};
+use crate::proto::ids::{EncKey, VaultId};
 use crate::proto::record::{ENVELOPE_VERSION, RecordKind};
 use zeroize::Zeroizing;
 
 use crate::seal::SealError;
-use crate::seal::keys::{config_identity, identity, recipient};
+use crate::seal::keys::{age_decrypt, age_encrypt, config_identity, identity, recipient};
 
 const VERSION: u8 = ENVELOPE_VERSION;
 /// version, kind, vault id, generation, version, written_at, name_len.
@@ -296,23 +297,43 @@ fn check(
     Ok(())
 }
 
-fn decrypt(identity: &age::x25519::Identity, value_ct: &[u8]) -> Result<Decoded, SealError> {
+/// Whether an age file's header carries an `X25519` recipient stanza. A
+/// stanza's body lines are base64 and cannot begin with `->`, and the header
+/// ends at the `---` line.
+fn has_x25519_stanza(value_ct: &[u8]) -> bool {
+    value_ct
+        .split(|b| *b == b'\n')
+        .take_while(|line| !line.starts_with(b"---"))
+        .any(|line| line.starts_with(b"-> X25519 "))
+}
+
+/// Decrypt with the generation's key. A hybrid generation's value is to the
+/// hybrid key alone: a file that also wraps its key for an X25519 recipient
+/// is refused, whether or not the hybrid stanza would open.
+fn decrypt(
+    identity: &dyn age::Identity,
+    hybrid: bool,
+    value_ct: &[u8],
+) -> Result<Decoded, SealError> {
     if !value_ct.starts_with(AGE_HEADER) {
         return Err(SealError::NotAge);
     }
-    let plain = Zeroizing::new(age::decrypt(identity, value_ct).map_err(|_| SealError::Decrypt)?);
+    if hybrid && has_x25519_stanza(value_ct) {
+        return Err(SealError::Decrypt);
+    }
+    let plain = age_decrypt(identity, value_ct)?;
     decode_envelope(&plain)
 }
 
 /// Encrypt a secret value to a descriptor's `vault_pub`.
 pub fn seal_value(
-    vault_pub: &Key32,
+    vault_pub: &EncKey,
     ctx: &EnvelopeContext,
     name: &str,
     value: &[u8],
 ) -> Result<Vec<u8>, SealError> {
     let envelope = encode_envelope(RecordKind::Secret, None, ctx, name, value)?;
-    age::encrypt(&recipient(vault_pub)?, &envelope).map_err(|e| SealError::Encrypt(e.to_string()))
+    age_encrypt(&*recipient(vault_pub)?, &envelope)
 }
 
 /// Decrypt a secret value and check every binding against `ctx` and `name`.
@@ -322,7 +343,7 @@ pub fn open_value(
     name: &str,
     value_ct: &[u8],
 ) -> Result<Opened, SealError> {
-    let decoded = decrypt(&identity(secret)?, value_ct)?;
+    let decoded = decrypt(&*identity(secret)?, secret.is_hybrid(), value_ct)?;
     check(&decoded, RecordKind::Secret, ctx, name)?;
     Ok(Opened {
         name: decoded.name,
@@ -334,14 +355,14 @@ pub fn open_value(
 /// Encrypt a config document to a descriptor's `config_pub`. The body is
 /// stored exactly as given.
 pub fn seal_config(
-    config_pub: &Key32,
+    config_pub: &EncKey,
     ctx: &EnvelopeContext,
     name: &str,
     format: ConfigFormat,
     body: &[u8],
 ) -> Result<Vec<u8>, SealError> {
     let envelope = encode_envelope(RecordKind::Config, Some(format), ctx, name, body)?;
-    age::encrypt(&recipient(config_pub)?, &envelope).map_err(|e| SealError::Encrypt(e.to_string()))
+    age_encrypt(&*recipient(config_pub)?, &envelope)
 }
 
 /// Decrypt a config document and check every binding against `ctx` and `name`.
@@ -351,7 +372,7 @@ pub fn open_config(
     name: &str,
     value_ct: &[u8],
 ) -> Result<OpenedConfig, SealError> {
-    let decoded = decrypt(&config_identity(secret)?, value_ct)?;
+    let decoded = decrypt(&*config_identity(secret)?, secret.is_hybrid(), value_ct)?;
     check(&decoded, RecordKind::Config, ctx, name)?;
     Ok(OpenedConfig {
         name: decoded.name,
@@ -520,5 +541,86 @@ mod tests {
         let debug = format!("{opened:?}");
         assert!(debug.contains("<12 bytes>"));
         assert!(!debug.contains("secret-value"));
+    }
+
+    /// A recipient that wraps the file key for two recipients and declares
+    /// the first one's labels: what a writer does to slip an X25519 stanza
+    /// into a file a hybrid key also opens. age's own encryptor refuses the
+    /// mix; nothing stops a writer that builds the header itself.
+    struct Both(Box<dyn age::Recipient>, Box<dyn age::Recipient>);
+
+    impl age::Recipient for Both {
+        fn wrap_file_key(
+            &self,
+            file_key: &age_core::format::FileKey,
+        ) -> Result<
+            (
+                Vec<age_core::format::Stanza>,
+                std::collections::HashSet<String>,
+            ),
+            age::EncryptError,
+        > {
+            let (mut stanzas, labels) = self.0.wrap_file_key(file_key)?;
+            stanzas.extend(self.1.wrap_file_key(file_key)?.0);
+            Ok((stanzas, labels))
+        }
+    }
+
+    #[test]
+    fn a_hybrid_generation_opens_hybrid_files_and_refuses_an_x25519_stanza() {
+        use crate::seal::keys::{age_encrypt, recipient};
+        use crate::seal::{new_hybrid_config_keypair, new_hybrid_vault_keypair};
+
+        let (secret, public) = new_hybrid_vault_keypair().unwrap();
+        assert!(secret.is_hybrid() && public.is_hybrid());
+        let ct = seal_value(&public, &ctx(), "K", b"value").unwrap();
+        assert!(ct.starts_with(AGE_HEADER) && !has_x25519_stanza(&ct));
+        assert!(ct.windows(18).any(|w| w == b"-> mlkem768x25519 "));
+        assert_eq!(
+            *open_value(&secret, &ctx(), "K", &ct).unwrap().value,
+            b"value"
+        );
+        let (config_secret, config_public) = new_hybrid_config_keypair().unwrap();
+        let ct = seal_config(&config_public, &ctx(), "app", ConfigFormat::Toml, b"a = 1").unwrap();
+        assert_eq!(
+            *open_config(&config_secret, &ctx(), "app", &ct)
+                .unwrap()
+                .body,
+            b"a = 1"
+        );
+
+        // A classical key cannot open a hybrid file, nor a hybrid key a
+        // classical one.
+        let (old_secret, old_public) = new_vault_keypair().unwrap();
+        let hybrid_ct = seal_value(&public, &ctx(), "K", b"value").unwrap();
+        assert!(matches!(
+            open_value(&old_secret, &ctx(), "K", &hybrid_ct).unwrap_err(),
+            SealError::Decrypt
+        ));
+        let classical = seal_value(&old_public, &ctx(), "K", b"value").unwrap();
+        assert!(has_x25519_stanza(&classical));
+        assert!(matches!(
+            open_value(&secret, &ctx(), "K", &classical).unwrap_err(),
+            SealError::Decrypt
+        ));
+
+        // The plant: one file key wrapped for the hybrid key and for an
+        // X25519 key the writer chose. The hybrid stanza is genuine and
+        // would open; the file is refused for the other one, because
+        // whoever holds that X25519 key (or breaks it later) reads the
+        // value too.
+        let envelope = encode_envelope(RecordKind::Secret, None, &ctx(), "K", b"value").unwrap();
+        let both = Both(recipient(&public).unwrap(), recipient(&old_public).unwrap());
+        let planted = age_encrypt(&both, &envelope).unwrap();
+        assert!(has_x25519_stanza(&planted));
+        assert!(matches!(
+            open_value(&secret, &ctx(), "K", &planted).unwrap_err(),
+            SealError::Decrypt
+        ));
+        // It is the stanza check that refuses it: the hybrid identity opens
+        // the same bytes, and so does the X25519 key.
+        let identity = identity(&secret).unwrap();
+        assert!(crate::seal::keys::age_decrypt(&*identity, &planted).is_ok());
+        assert!(decrypt(&*super::identity(&old_secret).unwrap(), false, &planted).is_ok());
     }
 }

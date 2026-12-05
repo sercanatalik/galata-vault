@@ -19,6 +19,16 @@ pub mod label {
     pub const OWNER_SIGN: &str = "gv/v1/owner-sign";
     /// A node's owner box (X25519) secret.
     pub const OWNER_BOX: &str = "gv/v1/owner-box";
+    /// A node's owner hybrid (ML-KEM-768 + X25519) seed.
+    pub const OWNER_KEM: &str = "gv/v1/owner-kem";
+    /// A token's hybrid seed: what its bundle is sealed to in a hybrid
+    /// generation. Nothing on the wire derives it.
+    pub const TOKEN_KEM: &str = "gv/v1/token-kem";
+    /// The owner's signature over a token's scope and hybrid key.
+    pub const TOKEN_KEM_RECORD: &str = "gv/v1/token-kem-record";
+    /// The key of a token holder's proof that a hybrid key is its own,
+    /// derived from the keys in its bundle.
+    pub const TOKEN_KEM_PROOF: &str = "gv/v1/token-kem-proof";
     /// A token's request-signing key: `HKDF(token_secret, token-auth ‖ 0 ‖ token_id)`.
     pub const TOKEN_AUTH: &str = "gv/v1/token-auth";
     /// A token's bundle-opening key. Nothing on the wire derives it.
@@ -47,9 +57,27 @@ pub mod label {
     /// The first line of a request signing input (a text form, see `sig`).
     pub const SIG: &str = "gv/v1/sig";
 
-    pub const ALL: [&str; 16] = [
-        CHILD, OWNER_SIGN, OWNER_BOX, TOKEN_AUTH, TOKEN_BOX, NAME_INDEX, NAME_ENC, NAME_AAD,
-        VAULT_ID, DESCRIPTOR, BUNDLE, TOKEN, RECORD, CHILDREN, REPORT, SIG,
+    pub const ALL: [&str; 20] = [
+        CHILD,
+        OWNER_SIGN,
+        OWNER_BOX,
+        OWNER_KEM,
+        TOKEN_AUTH,
+        TOKEN_BOX,
+        TOKEN_KEM,
+        TOKEN_KEM_RECORD,
+        TOKEN_KEM_PROOF,
+        NAME_INDEX,
+        NAME_ENC,
+        NAME_AAD,
+        VAULT_ID,
+        DESCRIPTOR,
+        BUNDLE,
+        TOKEN,
+        RECORD,
+        CHILDREN,
+        REPORT,
+        SIG,
     ];
 }
 

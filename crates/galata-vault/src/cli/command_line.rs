@@ -152,6 +152,12 @@ pub enum Command {
     /// it when it was minted. A token minted before 0.6.2 has no such
     /// record, and stops the rotation until one of the two flags says what
     /// becomes of it.
+    ///
+    /// Against a server that accepts them, rotating makes the vault hybrid
+    /// post-quantum (ML-KEM-768 with X25519), and it stays hybrid. A token
+    /// follows once its holder has opened the vault with a current client;
+    /// one that has not stops the rotation, or is revoked by it with
+    /// --revoke-not-ready.
     Rotate {
         /// Revoke every token that has no owner-signed record, in this
         /// rotation. Mint new ones afterwards.
@@ -163,6 +169,11 @@ pub enum Command {
         /// that changed a token's key receives the new generation's keys.
         #[arg(long)]
         trust_unsigned: bool,
+        /// When the rotation makes the vault hybrid: revoke every token
+        /// whose holder has not registered a hybrid key yet, instead of
+        /// stopping. Mint new ones afterwards.
+        #[arg(long)]
+        revoke_not_ready: bool,
     },
     /// Re-root a node (default: the selected environment): a fresh key and
     /// fresh vaults for it and every environment below it. Nothing held

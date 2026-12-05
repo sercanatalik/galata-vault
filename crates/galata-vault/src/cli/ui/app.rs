@@ -966,8 +966,10 @@ impl App {
                 }
             }
             Op::Rotate => {
-                let generation = self.open(&p.env)?.rotate()?;
-                Outcome::Done(format!("rotated {env} to generation {generation}"))
+                let rotated = self
+                    .open(&p.env)?
+                    .rotate_with(crate::owner::Unsigned::Refuse)?;
+                Outcome::Done(crate::browser::pages::rotated_message(&env, &rotated))
             }
             Op::DeleteEnv { recursive } => {
                 let removal = self.owner.env_remove(&p.env, *recursive)?;

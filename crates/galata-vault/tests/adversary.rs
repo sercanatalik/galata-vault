@@ -13,8 +13,8 @@
 
 use galata_vault::keys::{FullBundle, NameContext, NodeKey, TokenKeys, WriterKey, seal_for_scope};
 use galata_vault::proto::api::{
-    PutSecretRequest, PutSecretResponse, SecretList, SecretVersion, TokenSelf, TokenSummary,
-    VaultStatus,
+    KemProof, PutSecretRequest, PutSecretResponse, SecretList, SecretVersion, TokenSelf,
+    TokenSummary, VaultStatus,
 };
 use galata_vault::proto::audit::Actor;
 use galata_vault::proto::children::{ChildrenBlob, ChildrenRecord};
@@ -38,15 +38,56 @@ struct World {
     adv: Adversary,
     client: Api,
     owner: Core,
+    /// The owner's key: for the tests in which the attacker is given a
+    /// signature only the owner can make (an Ed25519 forgery, as a quantum
+    /// computer would produce).
+    key: NodeKey,
 }
 
 fn world() -> World {
+    world_of(false)
+}
+
+/// A vault from before hybrid generations: X25519 alone.
+fn classical_world() -> World {
+    world_of(true)
+}
+
+fn world_of(classical: bool) -> World {
     let adv = Adversary::start();
     let client = ClientBuilder::new(adv.url()).build().unwrap();
     let key = NodeKey::generate();
-    assert!(Core::create(&client, &key, "acme/dev").unwrap());
+    let created = if classical {
+        Core::create_classical(&client, &key, "acme/dev")
+    } else {
+        Core::create(&client, &key, "acme/dev")
+    };
+    assert!(created.unwrap());
     let owner = Core::open_owner(&client, &key, "acme/dev").unwrap();
-    World { adv, client, owner }
+    assert_eq!(owner.is_hybrid(), !classical);
+    World {
+        adv,
+        client,
+        owner,
+        key,
+    }
+}
+
+fn listed(st: &mut VaultStatus, id: galata_vault::proto::ids::TokenId) -> &mut TokenSummary {
+    st.tokens
+        .as_mut()
+        .expect("the owner is sent the token list")
+        .iter_mut()
+        .find(|t| t.token_id == id)
+        .expect("the token is listed")
+}
+
+fn rotations_sent(w: &World) -> usize {
+    w.adv
+        .log()
+        .iter()
+        .filter(|l| l.method == "POST" && l.path.starts_with("/v1/vault/rotations"))
+        .count()
 }
 
 impl World {
@@ -136,6 +177,21 @@ fn forged(
     version: u64,
     signer: &WriterKey,
 ) -> SecretVersion {
+    let to = core.descriptor().vault_pub.clone();
+    forged_to(core, &to, kind, name, body, version, signer)
+}
+
+/// The same, with a secret's value sealed to `vault_pub` in place of the
+/// descriptor's key.
+fn forged_to(
+    core: &Core,
+    vault_pub: &galata_vault::proto::ids::EncKey,
+    kind: RecordKind,
+    name: &str,
+    body: &[u8],
+    version: u64,
+    signer: &WriterKey,
+) -> SecretVersion {
     let d = &core.descriptor();
     let at = 1_757_500_000;
     let ctx = EnvelopeContext {
@@ -145,7 +201,7 @@ fn forged(
         written_at: at,
     };
     let value_ct = match kind {
-        RecordKind::Secret => seal_value(&d.vault_pub, &ctx, name, body).unwrap(),
+        RecordKind::Secret => seal_value(vault_pub, &ctx, name, body).unwrap(),
         RecordKind::Config => {
             seal_config(&d.config_pub, &ctx, name, ConfigFormat::Toml, body).unwrap()
         }
@@ -343,7 +399,7 @@ fn an_append_token_never_encrypts_to_a_substituted_key() {
     w.adv
         .rewrite_as::<TokenSelf>(Matcher::get("/v1/tokens/self"), move |me| {
             // vault_pub is bytes 21..53 of the descriptor.
-            me.descriptor.descriptor.0[21..53].copy_from_slice(&attacker_pub.0);
+            me.descriptor.descriptor.0[21..53].copy_from_slice(attacker_pub.as_bytes());
         });
     w.adv.clear_log();
     let vault = match w.open(&token) {
@@ -418,7 +474,7 @@ fn a_forged_bundle_is_refused() {
     let attacker = NodeKey::generate().owner();
     let bundle = seal_for_scope(
         &attacker,
-        &token.box_pub(),
+        &token.box_pub().into(),
         &token.id(),
         Scope::Read,
         &FullBundle::generate(1),
@@ -490,6 +546,46 @@ fn a_record_forged_with_meta_read_or_config_material_is_refused() {
         });
     let meta = w.open(&w.mint(Scope::Meta)).unwrap();
     integrity(meta.list().unwrap_err(), code::BAD_SIGNATURE);
+}
+
+/// A holder of the genuine writer key (an append token) seals a value with
+/// X25519 alone, to a key of its own, and signs the record: in a hybrid
+/// generation a reader refuses a value that is not sealed to the hybrid
+/// key, whoever signed it. (The file that wraps its key for both recipients
+/// is refused by the same check: the envelope vectors and the unit tests in
+/// `seal/envelope.rs` carry that one.)
+#[test]
+fn a_classical_ciphertext_in_a_hybrid_generation_is_refused() {
+    let w = world();
+    assert!(w.owner.is_hybrid());
+    w.put("S", b"genuine");
+    let held = Core::open_token(&w.client, w.mint(Scope::Append), "held").unwrap();
+    let writer = held
+        .secret_writer()
+        .expect("an append token holds the writer key");
+    let (_theirs, x25519) = new_vault_keypair().unwrap();
+    assert!(!x25519.is_hybrid());
+    let record = forged_to(
+        &w.owner,
+        &x25519,
+        RecordKind::Secret,
+        "S",
+        b"planted",
+        2,
+        &writer,
+    );
+    w.adv
+        .rewrite_as::<SecretVersion>(Matcher::get(&secret_path(&w.owner, "S")), move |v| {
+            *v = record.clone();
+        });
+    let read = w.open(&w.mint(Scope::Read)).unwrap();
+    let e = read.secret("S").unwrap_err();
+    // Not an integrity code: to the reader it is a value its key does not
+    // open, which is all a classical file is in a hybrid generation.
+    assert!(
+        e.to_string().contains("does not decrypt with this key"),
+        "{e}"
+    );
 }
 
 /// An append holder cannot write the owner-only children record, and a
@@ -696,6 +792,187 @@ fn a_token_key_or_scope_the_server_substituted_is_refused_at_rotation() {
     w.adv.clear_rules();
     assert_eq!(w.owner.rotate(&[]).unwrap(), 2);
     assert_eq!(rotations(&w), 1);
+}
+
+/// In a hybrid vault the bundle is sealed to the token's hybrid key, and the
+/// owner signed for that key as it did for the box key. A server that names
+/// its own hybrid key, with or without the record, gets nothing sealed to
+/// it.
+#[test]
+fn a_token_hybrid_key_the_server_substituted_is_refused_at_rotation() {
+    let w = world();
+    w.put("S", b"top secret");
+    let read = w.mint(Scope::Read).id();
+    let servers = TokenKeys::generate(VaultId([0; 16])).kem_pub().unwrap();
+    let status = Matcher::get("/v1/vault");
+
+    let key = servers.clone();
+    w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+        listed(st, read).kem_pub = Some(key.clone());
+    });
+    w.adv.clear_log();
+    integrity(refused(w.owner.rotate(&[])), code::BAD_SIGNATURE);
+    assert_eq!(rotations_sent(&w), 0, "a rotation was sent");
+
+    // The record left out, so that only a proof could vouch for the key;
+    // the server has no bundle key to make one with.
+    for proof in [None, Some(KemProof::new(1, Hash32([9; 32])))] {
+        w.adv.clear_rules();
+        let key = servers.clone();
+        w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+            let e = listed(st, read);
+            e.kem_pub = Some(key.clone());
+            e.kem_record_sig = None;
+            e.kem_proof = proof;
+        });
+        refused(w.owner.rotate(&[]));
+        assert_eq!(rotations_sent(&w), 0, "a rotation was sent");
+    }
+
+    w.adv.clear_rules();
+    assert_eq!(w.owner.rotate(&[]).unwrap(), 2);
+}
+
+/// The upgrade seals every key of the vault to hybrid keys the server lists
+/// for tokens that registered one. The holder's proof is keyed by the bundle
+/// it holds, which the server cannot open: a key the server puts in its
+/// place, under the genuine proof or one of its own, is refused, and so is a
+/// proof moved to a token of a greater scope.
+#[test]
+fn a_hybrid_key_the_server_registered_for_a_token_is_refused_at_the_upgrade() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let w = classical_world();
+    w.put("S", b"top secret");
+    let read = w.mint(Scope::Read);
+    let meta = w.mint(Scope::Meta);
+    let status = Matcher::get("/v1/vault");
+    let upgrade = |w: &World| w.owner.rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse);
+    // As tokens minted before hybrid vaults: no record of a hybrid key, and
+    // the holders register theirs by opening the vault.
+    let strip = |st: &mut VaultStatus| {
+        for t in st.tokens.as_mut().unwrap() {
+            t.kem_record_sig = None;
+        }
+    };
+    let proof_of = |id| {
+        // The proof each holder would send, made with its own bundle.
+        let keys = if id == read.id() { &read } else { &meta };
+        let me: TokenSelf = {
+            let m = Matcher::get("/v1/tokens/self").by(id);
+            w.adv.record(m.clone());
+            w.open(keys).unwrap();
+            w.adv.recorded_as(&m)
+        };
+        let descriptor = me
+            .descriptor
+            .verify_for(&keys.vault_id(), &me.owner_sign_pub)
+            .unwrap();
+        let bundle = keys
+            .open_bundle(
+                &me.bundle,
+                &me.owner_sign_pub,
+                me.scope.get().unwrap(),
+                descriptor.generation,
+                false,
+            )
+            .unwrap();
+        galata_vault::keys::kem_proof(&bundle, &keys.vault_id(), &id, &keys.kem_pub().unwrap())
+            .unwrap()
+    };
+    let (read_proof, meta_proof) = (proof_of(read.id()), proof_of(meta.id()));
+    let servers = TokenKeys::generate(VaultId([0; 16])).kem_pub().unwrap();
+    let (read_id, meta_id) = (read.id(), meta.id());
+    let (read_kem, meta_kem) = (read.kem_pub().unwrap(), meta.kem_pub().unwrap());
+
+    // The server's key under the holder's genuine proof.
+    let (key, mk) = (servers.clone(), meta_kem.clone());
+    w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+        strip(st);
+        let e = listed(st, read_id);
+        (e.kem_pub, e.kem_proof) = (Some(key.clone()), Some(read_proof));
+        let e = listed(st, meta_id);
+        (e.kem_pub, e.kem_proof) = (Some(mk.clone()), Some(meta_proof));
+    });
+    w.adv.clear_log();
+    integrity(refused(upgrade(&w)), code::BAD_SIGNATURE);
+    assert_eq!(rotations_sent(&w), 0, "a rotation was sent");
+
+    // A names-only token's key and proof, moved to the token that reads
+    // secrets: the meta holder would be sealed the vault key. The proof is
+    // keyed by the keys of the scope the owner signed for, and a meta
+    // bundle does not hold a read bundle's.
+    w.adv.clear_rules();
+    let mk = meta_kem.clone();
+    w.adv.rewrite_as::<VaultStatus>(status.clone(), move |st| {
+        strip(st);
+        let e = listed(st, read_id);
+        (e.kem_pub, e.kem_proof) = (Some(mk.clone()), Some(meta_proof));
+        let e = listed(st, meta_id);
+        (e.kem_pub, e.kem_proof) = (Some(mk.clone()), Some(meta_proof));
+    });
+    integrity(refused(upgrade(&w)), code::BAD_SIGNATURE);
+    assert_eq!(rotations_sent(&w), 0, "a rotation was sent");
+
+    // The genuine keys and proofs: the upgrade goes through, and both
+    // tokens read the hybrid generation.
+    w.adv.clear_rules();
+    let (rk, mk) = (read_kem.clone(), meta_kem.clone());
+    w.adv.rewrite_as::<VaultStatus>(status, move |st| {
+        strip(st);
+        let e = listed(st, read_id);
+        (e.kem_pub, e.kem_proof) = (Some(rk.clone()), Some(read_proof));
+        let e = listed(st, meta_id);
+        (e.kem_pub, e.kem_proof) = (Some(mk.clone()), Some(meta_proof));
+    });
+    let done = upgrade(&w).unwrap();
+    assert!(done.upgraded && done.left_behind.is_empty());
+    w.adv.clear_rules();
+    assert_eq!(
+        w.open(&read).unwrap().secret("S").unwrap().expose(),
+        b"top secret"
+    );
+    assert!(w.open(&meta).is_ok());
+}
+
+/// A hybrid vault does not go back. The attacker here is given what a
+/// quantum computer gives it, the owner's Ed25519 signature: a classical
+/// generation 2, correctly signed and linked, with a bundle sealed to the
+/// token's X25519 key. A client that saw the hybrid generation refuses it.
+#[test]
+fn a_classical_successor_of_a_hybrid_generation_is_refused() {
+    let w = world();
+    w.put("S", b"v");
+    let token = w.mint(Scope::Read);
+    let gen1 = w.open(&token).unwrap();
+    assert_eq!(gen1.secret("S").unwrap().expose(), b"v");
+    let pins = gen1.pins();
+    assert_eq!(pins.descriptor.unwrap().version, 2);
+
+    let owner = w.key.owner();
+    let full = FullBundle::generate(2);
+    let descriptor = full.descriptor(owner.vault_id(), w.owner.descriptor().hash(), now());
+    assert!(!descriptor.is_hybrid() && descriptor.follows(&w.owner.descriptor()));
+    let signed = owner.sign_descriptor(&descriptor);
+    let bundle = seal_for_scope(
+        &owner,
+        &token.box_pub().into(),
+        &token.id(),
+        Scope::Read,
+        &full,
+    )
+    .unwrap();
+    w.adv
+        .rewrite_as::<TokenSelf>(Matcher::get("/v1/tokens/self").by(token.id()), move |me| {
+            me.descriptor = signed.clone();
+            me.bundle = bundle.clone();
+        });
+    // Opened fresh it verifies: everything is signed. With what the client
+    // remembered, it is a downgrade.
+    let forged = w.open(&token).unwrap();
+    integrity(forged.set_pins(pins).unwrap_err(), code::KEY_MISMATCH);
+    // And the handle that was open refuses to move to it.
+    integrity(gen1.refresh().unwrap_err(), code::KEY_MISMATCH);
 }
 
 /// A genuine record from another vault, or of the other kind, does not pass

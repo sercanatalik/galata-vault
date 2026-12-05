@@ -164,13 +164,19 @@ pub fn dispatch(ctx: &mut Context, env: Option<&str>, command: Command) -> anyho
         Command::Rotate {
             revoke_unsigned,
             trust_unsigned,
+            revoke_not_ready,
         } => {
             let unsigned = match (revoke_unsigned, trust_unsigned) {
                 (true, _) => crate::owner::Unsigned::Revoke,
                 (_, true) => crate::owner::Unsigned::Trust,
                 _ => crate::owner::Unsigned::Refuse,
             };
-            tokens::rotate(ctx, env, unsigned)
+            let not_ready = if revoke_not_ready {
+                crate::owner::NotReady::Revoke
+            } else {
+                crate::owner::NotReady::Refuse
+            };
+            tokens::rotate(ctx, env, unsigned, not_ready)
         }
         Command::Rekey {
             path,

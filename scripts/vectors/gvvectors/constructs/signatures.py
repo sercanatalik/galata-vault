@@ -123,3 +123,12 @@ def build(f):
     verify("a small-order public key (the identity point) accepting anything", identity, msg, forged,
            "bad_signature")
     verify("a public key that is not a curve point", bytes([2]) + bytes(31), msg, good, "bad_signature")
+
+    # The owner's record of a token's hybrid key (appended: ids above stay).
+    kem = token.kem_pub
+    for desc, code in [("the owner signs a read token's scope and the hash of its hybrid key", 3),
+                       ("the same token and key as an admin token: another signature", 4)]:
+        sign("token_kem_record", "signatures.md#4.2", desc,
+             {"owner_node_key": owner.node.hex(), "token_id": token.id.hex(), "scope_code": code,
+              "kem_pub": kem.hex()},
+             proto.token_kem_record_input(owner.vault_id, token.id, code, kem), owner)

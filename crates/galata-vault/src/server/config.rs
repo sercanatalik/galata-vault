@@ -300,8 +300,8 @@ mod tests {
         let required = c.limits.max_rotation_body();
         assert_eq!(c.body_limit(), required);
         assert!(
-            required > 4 * 1024 * 1024,
-            "a full 4 MiB vault grows in base64, so the old fixed 4 MiB limit was too small"
+            required as u64 > c.limits.max_vault_bytes,
+            "a full vault grows in base64, so a limit equal to the byte quota is too small"
         );
 
         c.max_body_bytes = Some(required - 1);

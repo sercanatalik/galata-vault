@@ -530,15 +530,21 @@ pub fn status(ctx: &mut Context, env: Option<&str>) -> anyhow::Result<()> {
     let mut target = Target::select(ctx, env)?;
     let opened = target.open()?;
     let label = opened.label().to_owned();
-    let status = match &opened {
-        Opened::Owner(env) => env.status_at_open().clone(),
-        Opened::Token(v) => v.status()?,
+    let (status, hybrid) = match &opened {
+        Opened::Owner(env) => (env.status_at_open().clone(), env.is_hybrid()),
+        Opened::Token(v) => (v.status()?, v.is_hybrid()),
     };
     target.done(opened)?;
+    let bin = ctx.branding().bin_name;
     let mut lines = vec![
         format!("environment  {label}"),
         format!("vault id     {}", status.vault_id),
         format!("generation   {}", status.generation),
+        if hybrid {
+            "encryption   hybrid post-quantum (ML-KEM-768 with X25519)".to_owned()
+        } else {
+            format!("encryption   X25519 (not post-quantum; `{bin} rotate` upgrades it)")
+        },
         format!("configs      {} live", status.config_count),
         format!("created      {}", fmt_time(status.created_at)),
         format!("last active  {}", fmt_time(status.last_active_at)),
@@ -552,7 +558,18 @@ pub fn status(ctx: &mut Context, env: Option<&str>) -> anyhow::Result<()> {
         ),
     ];
     if let Some(tokens) = &status.tokens {
-        lines.push(format!("tokens       {}", tokens.len()));
+        let waiting = tokens
+            .iter()
+            .filter(|t| !t.hybrid_ready(status.generation))
+            .count();
+        lines.push(if hybrid || waiting == 0 {
+            format!("tokens       {}", tokens.len())
+        } else {
+            format!(
+                "tokens       {} ({waiting} with no hybrid key yet; see `{bin} token ls`)",
+                tokens.len()
+            )
+        });
     }
     for line in lines {
         ctx.out_line(&line)?;

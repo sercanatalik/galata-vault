@@ -46,7 +46,7 @@ fi
 
 # Value and name crypto: what a server must never link. Signature and hash
 # crates are not here -- the server verifies request signatures.
-VALUE_CRYPTO="chacha20poly1305 crypto_box age bech32 hkdf hmac"
+VALUE_CRYPTO="chacha20poly1305 crypto_box age bech32 hkdf hmac hpke ml-kem x-wing sha3"
 HOST="keyring rlimit rpassword clap pyo3"
 SERVING="rusqlite axum tokio tracing"
 # What only the two browser UIs link: a server that linked either would be

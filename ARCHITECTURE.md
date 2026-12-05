@@ -47,7 +47,7 @@ Client side, bottom to top:
 - **`cli`**: the `gv` command and the `gv ui` local UI, as a
   library another binary can brand. Built on the SDK. Start at `src/cli.rs`
   and `src/context.rs`.
-- **`enroll`** (feature `cli`): the `gv-enroll v1` exchange, shared by
+- **`enroll`** (feature `cli`): the `gv-enroll v2` exchange, shared by
   `gv enroll` and the hosted UI: the request, collect and done bodies, the
   code derived from the host's public key, and sealing a grant to that key.
   Start at `src/enroll.rs`.

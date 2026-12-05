@@ -5,6 +5,7 @@
 //! gvt1_ = token_id(16) ‖ vault_id(16) ‖ token_secret(32)
 //! token_auth (Ed25519) = HKDF(token_secret, "gv/v1/token-auth" ‖ 0 ‖ token_id)   signs requests
 //! token_box  (X25519)  = HKDF(token_secret, "gv/v1/token-box"  ‖ 0 ‖ token_id)   opens the bundle
+//! token_kem  (hybrid)  = HKDF(token_secret, "gv/v1/token-kem"  ‖ 0 ‖ token_id)   opens a hybrid bundle
 //! ```
 //!
 //! The server registers only the two public keys. A request carries a
@@ -15,15 +16,16 @@ use crate::proto::FormatError;
 use crate::proto::api::{Scope, SignedBundle, report_signing_input};
 use crate::proto::codec::TokenString;
 use crate::proto::frame::label;
-use crate::proto::ids::{Key32, Sig64, TokenId, VaultId};
+use crate::proto::ids::{EncKey, KemPub, Key32, Sig64, TokenId, VaultId};
 use crate::proto::integrity::IntegrityError;
 use crate::proto::sig::{SigActor, SigParams, SignedRequest, signing_input};
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
 use crate::keys::KeyError;
-use crate::keys::bundle::{Binding, Bundle, expect_scope, open_bundle};
+use crate::keys::bundle::{Binding, Bundle, Opener, expect_scope, open_bundle};
 use crate::keys::kdf::{derive32, info};
+use crate::keys::kem::KemSecret;
 use crate::keys::random::random_bytes;
 
 pub struct TokenKeys {
@@ -34,6 +36,7 @@ pub struct TokenKeys {
     auth_pub: Key32,
     boxing: crypto_box::SecretKey,
     box_pub: Key32,
+    kem: KemSecret,
 }
 
 impl std::fmt::Debug for TokenKeys {
@@ -60,7 +63,10 @@ impl TokenKeys {
         let auth = SigningKey::from_bytes(&auth_seed);
         let box_secret = derive32(secret.as_slice(), &info(label::TOKEN_BOX, &id.0));
         let boxing = crypto_box::SecretKey::from_bytes(*box_secret);
+        let kem =
+            KemSecret::from_bytes(derive32(secret.as_slice(), &info(label::TOKEN_KEM, &id.0)));
         TokenKeys {
+            kem,
             auth_pub: Key32(auth.verifying_key().to_bytes()),
             box_pub: Key32(*boxing.public_key().as_bytes()),
             id,
@@ -96,9 +102,23 @@ impl TokenKeys {
         self.auth_pub
     }
 
-    /// What the token's bundle is sealed to.
+    /// What the token's bundle is sealed to in a classical generation.
     pub fn box_pub(&self) -> Key32 {
         self.box_pub
+    }
+
+    /// What the token's bundle is sealed to in a hybrid generation.
+    pub fn kem_pub(&self) -> Result<KemPub, KeyError> {
+        self.kem.public()
+    }
+
+    /// The key a bundle of a generation of this kind is sealed to.
+    pub fn seal_key(&self, hybrid: bool) -> Result<EncKey, KeyError> {
+        Ok(if hybrid {
+            EncKey::Hybrid(self.kem_pub()?)
+        } else {
+            EncKey::X25519(self.box_pub)
+        })
     }
 
     /// Sign a request with a fresh random nonce.
@@ -135,12 +155,16 @@ impl TokenKeys {
     /// - the owner key must hash to the pinned vault id;
     /// - the owner's signature must bind this vault, token, scope and generation;
     /// - the plaintext must name the same, and be the scope's kind.
+    ///
+    /// `hybrid` is the generation's kind, from its verified descriptor: a
+    /// hybrid generation's bundle opens only with the hybrid key.
     pub fn open_bundle(
         &self,
         signed: &SignedBundle,
         owner_sign_pub: &Key32,
         scope: Scope,
         generation: u32,
+        hybrid: bool,
     ) -> Result<Bundle, KeyError> {
         if VaultId::from_owner_sign_pub(owner_sign_pub) != self.vault_id {
             return Err(IntegrityError::KeyMismatch("owner signing key").into());
@@ -152,8 +176,13 @@ impl TokenKeys {
             scope.code(),
             generation,
         )?;
+        let opener = if hybrid {
+            Opener::Kem(&self.kem)
+        } else {
+            Opener::Box(&self.boxing)
+        };
         let bundle = open_bundle(
-            &self.boxing,
+            opener,
             &signed.sealed.0,
             &Binding {
                 vault_id: self.vault_id,

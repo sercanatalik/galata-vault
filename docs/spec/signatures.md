@@ -103,7 +103,7 @@ that the key hashes to the vault id (protocol.md#2). Conformance: the
 ## 3. Descriptor signature
 
 The owner signing key signs `frame("gv/v1/descriptor", descriptor)` over the
-189-byte descriptor (records.md#1). Verified by every client from its pinned
+descriptor's bytes, 189 or 2557 by its version (records.md#1). Verified by every client from its pinned
 vault id (records.md#1.4) and by the server before it stores a descriptor
 (at creation and at rotation).
 
@@ -134,6 +134,32 @@ the token (protocol.md#8): the token list is the server's, and without the
 record a rotating owner would seal the next generation's keys to whatever
 key and scope the list named. Conformance: "token records are kept and
 returned" (README.md#6).
+
+<a id="4.2"></a>
+### 4.2 Token hybrid key record signature
+
+The owner signing key signs
+
+```
+frame("gv/v1/token-kem-record", vault_id(16) ‖ token_id(16) ‖ scope(u8) ‖ SHA-256(kem_pub))
+```
+
+where `kem_pub` is the token's 1216-byte hybrid public key (keys.md#6) and
+the scope code is that of records.md#2.2. It is the hybrid counterpart of
+§4.1, under its own label: the owner's statement of which hybrid key a
+token's bundle is sealed to in a hybrid generation. The owner makes it
+
+- when it mints the token, if the vault is hybrid or the server accepts
+  hybrid generations (protocol.md#3), or
+- in the rotation that makes the vault hybrid, for a token whose holder
+  registered the key and proved it (keys.md#6.1, protocol.md#8.1).
+
+Verified by the server when a token is registered with one and when a
+rotation supplies one, against the hybrid key it holds for the token, and by
+the owner before a rotation seals anything to that key. Once the server
+holds a record for a token, the token's hybrid key cannot be replaced
+(http-api.md#2). Conformance: "a token registers its hybrid key once"
+(README.md#6).
 
 <a id="5"></a>
 ## 5. Record (writer) signature
@@ -180,9 +206,18 @@ crosses the wire (protocol.md#11).
 | descriptor | owner signing key | server; every client | `frame(gv/v1/descriptor, descriptor)` | records.md#1.2 |
 | bundle | owner signing key | server; the holder | `frame(gv/v1/bundle, …)` | records.md#2.4 |
 | token record | owner signing key | server; the rotating owner | `frame(gv/v1/token, …)` | §4.1 |
+| token hybrid key record | owner signing key | server; the rotating owner | `frame(gv/v1/token-kem-record, …)` | §4.2 |
 | record | the generation's writer key for the kind | server; every client | `frame(gv/v1/record, …)` | records.md#4 |
 | children | owner signing key | server; the owner | `frame(gv/v1/children, …)` | records.md#5.2 |
 | leaked-token report | `token_auth` | server | `frame(gv/v1/report, token_id ‖ ts)` | §7 |
+
+The holder's proof for a hybrid key (keys.md#6.1) is an HMAC, not a
+signature: it is keyed by the bundle's keys, which the owner also holds, so
+only the owner can check it.
+
+Every signature above is Ed25519, in hybrid vaults as in classical ones. A
+hybrid generation protects what is encrypted; it does not make a signature
+unforgeable by an adversary that can break Ed25519 (`docs/threat-model.md`).
 
 The protocol has no rekey proof: a rekey is a client-driven sequence of
 creations, writes, children updates and deletions, each authenticated as

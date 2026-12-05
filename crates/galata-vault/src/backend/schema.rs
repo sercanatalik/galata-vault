@@ -18,6 +18,10 @@ const FIRST: i64 = 1;
 /// box key. NULL for a token registered before it existed.
 const TOKEN_RECORDS: i64 = 2;
 
+/// Tokens gain a hybrid key: the key itself, the owner's signature over it,
+/// and the holder's proof for one the owner has not signed for yet.
+const TOKEN_HYBRID_KEYS: i64 = 3;
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (
         FIRST,
@@ -150,6 +154,13 @@ CREATE INDEX spent_expiry ON spent (expires_at);
     (
         TOKEN_RECORDS,
         "ALTER TABLE tokens ADD COLUMN record_sig BLOB;",
+    ),
+    (
+        TOKEN_HYBRID_KEYS,
+        "ALTER TABLE tokens ADD COLUMN kem_pub BLOB;
+         ALTER TABLE tokens ADD COLUMN kem_record_sig BLOB;
+         ALTER TABLE tokens ADD COLUMN kem_proof_generation INTEGER;
+         ALTER TABLE tokens ADD COLUMN kem_proof BLOB;",
     ),
 ];
 

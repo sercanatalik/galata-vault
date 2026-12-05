@@ -80,7 +80,7 @@ renamed, removed or given another meaning.
 | `bad_encoding` | Input that is not valid in its encoding: a character outside base62, hex or base64url; a base62 value too large for its width; text that is not UTF-8, JSON or TOML where one is required; a malformed `GV-Sig` header; a JSON document with a missing, repeated or unknown field where the format is strict; a proof-of-work challenge that does not decode or states a difficulty above the maximum. |
 | `bad_length` | A fixed-length field or construct of the wrong length, or longer than its maximum (a base62 or checksummed string with characters past its width, a descriptor of the wrong length, a bundle body that is not its kind's length, an envelope name longer than 256 bytes). |
 | `truncated` | Input shorter than its fixed part: a string cut short, a bundle plaintext shorter than its header, an envelope shorter than its fields or name. |
-| `unknown_version` | A version marker this implementation does not know: a string or kit under another version digit, a descriptor, bundle, envelope or children-record version byte, a kit `v`, `GV-Sig v=1`, or a value that does not start with the age v1 header. |
+| `unknown_version` | A version marker this implementation does not know: a string or kit under another version digit, a descriptor, bundle, envelope or children-record version byte, a kit `v`, `GV-Sig v=1`, or a value that does not start with the age v1 header. Also a bundle plaintext or children record of a known version that is not the one its generation's kind calls for ([records.md#2.1](records.md#2.1), [records.md#5.1](records.md#5.1)). |
 | `unknown_kind` | A kind code this implementation does not know: a bundle kind, a record kind. |
 | `unknown_format` | A config format code this implementation does not know ([records.md#3](records.md#3)). |
 | `kind_mismatch` | A known kind other than the one expected: a string without the expected prefix, a bundle whose kind is not the scope's, a child key where a bundle is expected or the reverse, a secret envelope where a config is expected, a recovery kit for a path below a project. |
@@ -88,7 +88,7 @@ renamed, removed or given another meaning.
 | `key_mismatch` | A public key that does not hash to the pinned vault id ([keys.md#5](keys.md#5)). |
 | `vault_mismatch` | A descriptor, bundle, envelope or child key that names another vault than the one expected. |
 | `token_mismatch` | A bundle that names another token than its holder. |
-| `generation_mismatch` | A bundle, envelope or descriptor that names another generation than the one expected, or a descriptor that is not the generation after its predecessor. |
+| `generation_mismatch` | A bundle, envelope or descriptor that names another generation than the one expected, or a descriptor that is not the generation after its predecessor; a hybrid key proof for another generation than the one it is checked against ([keys.md#6.1](keys.md#6.1)). |
 | `version_mismatch` | An envelope that names another record version than the one expected. |
 | `written_at_mismatch` | An envelope that names another write time than the one expected. |
 | `name_mismatch` | A decrypted name that does not match the index it was listed under, or an envelope that names another record name. |
@@ -101,7 +101,7 @@ renamed, removed or given another meaning.
 | `unknown_value` | An audit row, in a known row format, naming an action or actor kind this implementation does not know; the row cannot be hashed, so verification refuses ([audit.md#4](audit.md#4)). |
 | `bad_path` | A string that is not a path ([formats.md#3](formats.md#3)). |
 | `bad_server` | A server URL a client must not use: not `https://`, and not `http://` to a loopback address. |
-| `bad_proof` | A proof-of-work nonce that does not give the challenge's difficulty ([hosted.md#2](hosted.md#2)). |
+| `bad_proof` | A proof-of-work nonce that does not give the challenge's difficulty ([hosted.md#2](hosted.md#2)); a token holder's hybrid key proof whose MAC does not verify for the key, the token and the scope the owner signed for ([keys.md#6.1](keys.md#6.1)). |
 | `expired` | A proof-of-work challenge opened after its expiry time. |
 
 <a id="5"></a>
@@ -114,6 +114,12 @@ envelope plaintexts, audit hashes), and every randomised construction (age
 files, sealed boxes, name ciphertexts) in the open direction: fixed
 ciphertext and key in, the plaintext or the failure out. Negative cases name
 their failure from [§4](#4).
+
+The hybrid forms ([records.md#1.5](records.md#1.5)) have their cases in the
+same files, beside the classical ones. A case whose inputs carry
+`"hybrid": true` is of a hybrid generation: its keys are hybrid seeds and
+its sealed inputs are age files to an `mlkem768x25519` recipient. A case
+without the field is classical.
 
 <a id="5.1"></a>
 ### 5.1 File format
@@ -189,6 +195,9 @@ field of `inputs` or `outputs`.
 | `vault_id` | `owner_sign_pub` | `vault_id` |
 | `token` | `token_id`, `vault_id`, `secret` | `token` (the `gvt1_` string), `auth_seed`, `auth_pub`, `box_secret`, `box_pub` |
 | `name_keys` | `name_key` | `index_key`, `enc_key` |
+| `kem_pub` | `seed` | `public`: the 1216-byte hybrid public key ([records.md#1.5](records.md#1.5)) |
+| `owner_kem` | `owner_node_key` | `kem_seed`, `kem_pub` |
+| `token_kem` | `token_id`, `vault_id`, `secret` | `kem_seed`, `kem_pub` |
 
 **names** ([keys.md#8](keys.md#8))
 
@@ -213,6 +222,11 @@ field of `inputs` or `outputs`.
 | `open_token` | `token_id`, `vault_id`, `token_secret`, `owner_sign_pub`, `scope`, `generation`, `sealed`, `sig`, and optionally `descriptor` (`generation` and the four public keys) | `kind`, `name_key`, and each key the kind holds: `vault_sk`, `config_sk`, `secret_writer`, `config_writer` |
 | `open_owner` | `owner_node_key`, `generation`, `sealed`, `sig` | as `open_token` |
 | `open_child` | `owner_node_key` (the parent's), `sealed` | `node_key` |
+| `kem_proof` | the inputs of `open_token`, and `kem_pub` | `generation`, `message` (the bytes the MAC covers), `mac` ([keys.md#6.1](keys.md#6.1)) |
+| `verify_kem_proof` | `owner_node_key`, `token_id`, `scope` (the signed scope), `generation`, `sealed`, `sig` (the owner's bundle of that generation), `kem_pub`, `proof_generation`, `mac` | none |
+
+With `"hybrid": true`, `open_token`, `open_owner` and `open_child` open with
+the holder's hybrid key and expect plaintext version 2.
 
 **envelopes** ([records.md#3](records.md#3))
 
@@ -220,7 +234,7 @@ field of `inputs` or `outputs`.
 |---|---|---|
 | `encode` | `kind`, `format` (`null` for a secret), `vault_id`, `generation`, `version`, `written_at`, `name`, `body` | `plaintext` |
 | `decode` | `plaintext` | `kind`, `format`, `vault_id`, `generation`, `version`, `written_at`, `name`, `body` |
-| `open` | `open_as` (`secret` or `config`), `secret_key`, `value_ct`, and the expected `vault_id`, `generation`, `version`, `written_at`, `name` | `body`, `format` |
+| `open` | `open_as` (`secret` or `config`), `secret_key`, `value_ct`, and the expected `vault_id`, `generation`, `version`, `written_at`, `name`; optionally `hybrid` (`secret_key` is then a hybrid seed, and a file with an X25519 stanza is refused) | `body`, `format` |
 
 **records** ([records.md#4](records.md#4))
 
@@ -236,7 +250,7 @@ field of `inputs` or `outputs`.
 | `encode` | `children` (entries) | `plaintext` (canonical JSON text) |
 | `parse` | `plaintext` | `plaintext` (canonical) |
 | `sign` | `owner_node_key`, `version`, `ct` | `signing_input`, `sig` |
-| `open` | `owner_node_key`, `version`, `ct`, `sig` | `plaintext` (canonical) |
+| `open` | `owner_node_key`, `version`, `ct`, `sig`; optionally `hybrid` (the vault is hybrid: the owner's hybrid key opens it, and the record must be `v` 2) | `plaintext` (canonical) |
 
 **kits** ([records.md#6](records.md#6))
 
@@ -252,6 +266,7 @@ field of `inputs` or `outputs`.
 | `header` | `header` | `actor`, `token`, `vault_id`, `ts`, `nonce`, `sig` |
 | `descriptor` | `owner_node_key`, `descriptor` | `signing_input`, `sig` |
 | `bundle` | `owner_node_key`, `token_id`, `scope_code`, `generation`, `sealed` | `signing_input`, `sig` |
+| `token_kem_record` | `owner_node_key`, `token_id`, `scope_code`, `kem_pub` | `signing_input`, `sig` ([signatures.md#4.2](signatures.md#4.2)) |
 | `children` | `owner_node_key`, `version`, `ct` | `signing_input`, `sig` |
 | `report` | `token_id`, `vault_id`, `token_secret`, `ts` | `signing_input`, `sig` |
 | `verify` | `public_key`, `message`, `sig` | none |
@@ -281,12 +296,19 @@ implementation of the protocol that shares no code with the Rust crates.
 - **What it uses.** SHA-256, HMAC, CRC-32 and BLAKE2b from the Python
   standard library, with HKDF written out from RFC 5869; Ed25519, X25519 and
   ChaCha20-Poly1305 from `cryptography` (OpenSSL); XChaCha20-Poly1305 and the
-  sealed box from PyNaCl (libsodium). BLAKE3 and age v1 (the X25519
-  recipient and the STREAM payload) are written out from their
-  specifications. It does not wrap the Rust `age` crate.
+  sealed box from PyNaCl (libsodium). BLAKE3 and age v1 (the X25519 and
+  `mlkem768x25519` recipients and the STREAM payload) are written out from
+  their specifications. For the hybrid recipient, ML-KEM-768 key generation
+  and decapsulation are OpenSSL's, through `cryptography`; encapsulation is
+  written out from FIPS 203, because a reproducible vector must be given
+  the encapsulation randomness and no library takes it; X-Wing, which
+  combines ML-KEM-768 with X25519, is written out from its draft. It does
+  not wrap the Rust `age` crate.
 - **Checked before it generates.** Before writing any file it decrypts every
   vector of the vendored C2SP CCTV age subset (`testdata/cctv/age/`) and
-  requires the outcome each one expects. A disagreement stops generation.
+  requires the outcome each one expects, the hybrid files among them, and
+  it requires OpenSSL to decapsulate what its written-out ML-KEM
+  encapsulation produced. A disagreement stops generation.
   The BLAKE3 implementation is checked against published values and against
   the audit hashes committed before it existed.
 - **Randomness.** Every randomised construction takes its randomness (age
@@ -369,6 +391,13 @@ against this specification as a black box.
 | C16 | protocol.md#8 | A rotation that revokes a token: the new generation verifies, the revoked token is refused |
 | C17 | records.md#5 | The children record is owner-only |
 | C18 | signatures.md#4.1 | Token records are kept and returned: each token's owner-signed record comes back with the token list, before and after a rotation |
+| C19 | protocol.md#2 | A hybrid vault is created: a version 2 descriptor and an age owner bundle are stored and served back, and a hybrid descriptor with an owner bundle that is not an age file is refused with `invalid_request` |
+| C20 | protocol.md#8.1 | A rotation makes a vault hybrid: the version 2 generation verifies, every surviving token has an owner-signed hybrid key and an age bundle, and a batch that leaves one without is refused with `incomplete_rotation` |
+| C21 | protocol.md#4.3 | A token registers its hybrid key once: the key and proof come back with the token list, a second registration is 409 `conflict`, and a proof for another generation is 409 `stale_generation` |
+| C22 | protocol.md#8.1 | A hybrid vault does not rotate back: an owner-signed, correctly linked version 1 descriptor after a version 2 one is refused with `key_mismatch`, and nothing changes |
+
+A server that does not advertise the hybrid formats (http-api.md#6) gets
+C19 to C22 as `skip`.
 
 The embedded target has no HTTP layer, so it reports C11 and C15 as `skip`,
 not applicable; every other case runs on both targets.
@@ -436,6 +465,10 @@ count those as enforcement.
   token's box secret *(adversarial test)*.
 - [#3](keys.md#3): a new label lands in the same change as the code that
   uses it. The guard checks the set, not the timing.
+- [#6.1](keys.md#6.1): the owner checks a proof against the scope it
+  signed for, in constant time, and treats a proof for another generation
+  as none *(unit and adversarial tests)*; the server stores a proof without
+  checking it.
 - [#8.3](keys.md#8.3): a fresh random nonce for every name encryption.
 
 **records.md**
@@ -443,6 +476,11 @@ count those as enforcement.
   not generation 1 with a zero `prev_hash`, and a rotation descriptor that
   does not follow the current one.
 - [#1.4](records.md#1.4): no key is used before the descriptor verifies.
+- [#1.5](records.md#1.5): a hybrid public key age refuses is refused (the
+  check is age's).
+- [#2.3](records.md#2.3): in a hybrid generation every bundle is sealed to
+  a hybrid key, and a holder opens only with the key of the generation's
+  kind *(adversarial test)*.
 - [#2.4](records.md#2.4): the server verifies a bundle's owner signature
   before storing it.
 - [#2.5](records.md#2.5): the order of checks when an input has several
@@ -455,7 +493,8 @@ count those as enforcement.
   failure *(adversarial test)*.
 - [#5.2](records.md#5.2): the server refuses an owner write of the children
   record whose signature does not verify (C17 checks only that tokens are
-  refused).
+  refused); the record moves to version 2 in the rotation that makes its
+  vault hybrid, every sealed child key with it *(unit test)*.
 - [#6](records.md#6): kit files are written with mode 0600, and error
   messages never quote a kit.
 
@@ -467,6 +506,10 @@ count those as enforcement.
   only after the signature verifies, and is kept until `ts` + 600 s; vault
   expiry is checked before the nonce; `token_expired` only after proof of
   possession.
+- [#4.2](signatures.md#4.2): the owner verifies a token's hybrid key record
+  before sealing to the key *(adversarial test)*; the server's
+  `bad_signature` for a record that does not verify (the signing input has
+  vectors).
 - [#7](signatures.md#7): the server's handling of a leak report (its signing
   input has vectors).
 
@@ -482,9 +525,13 @@ count those as enforcement.
 - [#2](protocol.md#2): a client refuses a server without protocol `"1"`
   before sending anything authenticated *(unit test)*; proof of work only
   when the capabilities ask; the empty children record written under
-  `If-None-Match: *`.
-- [#3](protocol.md#3): the server's mint refusals, and the TTL defaults and
-  maximums.
+  `If-None-Match: *`; a client creates only hybrid vaults, and refuses a
+  server that does not advertise the hybrid formats *(unit test)*.
+- [#3](protocol.md#3): the server's mint refusals, the hybrid key ones
+  included, and the TTL defaults and maximums.
+- [#4.3](protocol.md#4.3): a holder registers on opening, best effort, and
+  only in a classical vault; a stale proof may be replaced (C21 checks the
+  once-only rule and the generation).
 - [#4.1](protocol.md#4.1), [#4.2](protocol.md#4.2): the client's opening
   checks and their order, and `unsupported_by_client` for an unknown scope
   *(unit and adversarial tests)*.
@@ -493,6 +540,12 @@ count those as enforcement.
   `not_age_ciphertext`, `stale_generation` and `bad_signature` refusals.
 - [#8](protocol.md#8): the client's rotation steps, `incomplete_rotation`,
   and a body limit that fits the largest batch.
+- [#8.1](protocol.md#8.1): the client's choice of the next generation's
+  kind; its verification of every hybrid key before it seals to one, and
+  the three ways it treats a token that is not ready *(unit and adversarial
+  tests)*; the server's refusals other than those C20 and C22 check (the
+  hybrid key record for a token with no key on file, the `children` record's
+  signature and version, a stored children record left behind).
 - [#9](protocol.md#9), [#11](protocol.md#11), [#12](protocol.md#12): the
   rekey steps; journaling inside the transaction, and a 503 when the journal
   fails; every pin rule *(adversarial test)*.
@@ -516,7 +569,7 @@ count those as enforcement.
   server, and the document fetched once per handle *(unit tests)*; ancestors
   kept alive only when expiry is announced.
 - [#7.1](http-api.md#7.1): a new request field is sent only when advertised
-  (no such field exists yet).
+  (the hybrid key fields, [#6.3](http-api.md#6.3)) *(unit test)*.
 - [#7.3](http-api.md#7.3): which operations refuse with
   `unsupported_by_client`, the status-class kind of an unknown code, and the
   report of unverifiable audit rows *(unit tests)*.

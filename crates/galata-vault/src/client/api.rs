@@ -9,9 +9,9 @@ use crate::keys::{OwnerKeys, TokenKeys};
 use crate::proto::api::{
     AuditPage, Capabilities, ChallengePurpose, ChallengeRequest, ChallengeResponse,
     CreateVaultRequest, CreateVaultResponse, DeleteRecordRequest, DescriptorList, ErrorCode,
-    PROTOCOL, PutSecretRequest, PutSecretResponse, RegisterTokenRequest, RegisterTokenResponse,
-    ReportTokenRequest, RevokeResponse, RotationRequest, RotationResponse, SecretList,
-    SecretVersion, TokenSelf, VaultStatus, VersionList, VersionMeta,
+    PROTOCOL, PutSecretRequest, PutSecretResponse, RegisterTokenKemRequest, RegisterTokenRequest,
+    RegisterTokenResponse, ReportTokenRequest, RevokeResponse, RotationRequest, RotationResponse,
+    SecretList, SecretVersion, TokenSelf, VaultStatus, VersionList, VersionMeta,
 };
 use crate::proto::children::ChildrenBlob;
 use crate::proto::ids::{NameHmac, TokenId};
@@ -449,6 +449,33 @@ impl Api {
     /// `GET /v1/tokens/self`: what the server holds for this token.
     pub fn token_self(&self, token: &TokenKeys) -> Result<Answer<TokenSelf>, ApiError> {
         self.get("/v1/tokens/self", Auth::Token(token))
+    }
+
+    /// `PUT /v1/tokens/self/kem`: register this token's hybrid key, with
+    /// its proof. Once only.
+    pub fn register_token_kem(
+        &self,
+        token: &TokenKeys,
+        request: &RegisterTokenKemRequest,
+    ) -> Result<Answer<TokenSelf>, ApiError> {
+        let body = encode(request)?;
+        self.call(
+            Method::Put,
+            "/v1/tokens/self/kem",
+            Some(&body),
+            Auth::Token(token),
+            None,
+        )?
+        .json()
+    }
+
+    /// Whether the server accepts hybrid generations. One that publishes no
+    /// capabilities, or no formats, does not.
+    pub fn accepts_hybrid(&self) -> Result<bool, ApiError> {
+        Ok(self
+            .capabilities()?
+            .and_then(|c| c.formats)
+            .is_some_and(|f| f.hybrid()))
     }
 
     /// `POST /v1/challenges`: a proof-of-work challenge.

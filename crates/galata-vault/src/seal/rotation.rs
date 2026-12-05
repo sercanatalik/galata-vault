@@ -16,15 +16,27 @@
 //!    new generation;
 //! 4. the tokens to revoke, dropped in the same transaction.
 //!
+//! A rotation is also how a vault becomes hybrid. When the plan asks for it
+//! the new generation's keys are ML-KEM-768 + X25519, every bundle is sealed
+//! to its holder's hybrid key, and the children record is resealed in the
+//! same batch. A token's hybrid key is checked like its box key: by a record
+//! the owner signed, or, for a token minted before the vault was hybrid, by
+//! the holder's proof made with its own bundle keys, which the owner then
+//! signs a record for. A hybrid vault never rotates back.
+//!
 //! The server applies all of it or none of it, and refuses a batch built from
 //! a stale revision, missing any retained version, or failing any signature.
 
-use crate::keys::{FullBundle, OwnerKeys, seal_for_scope, seal_owner_bundle};
+use crate::keys::{
+    FullBundle, KeyError, OwnerKeys, seal_child_key, seal_for_scope, seal_owner_bundle,
+    verify_kem_proof,
+};
 use crate::proto::api::{
     ResealedBundle, RotatedVersion, RotationRequest, SecretVersion, VaultStatus,
 };
+use crate::proto::children::{ChildEntry, ChildMode, ChildrenRecord};
 use crate::proto::descriptor::Descriptor;
-use crate::proto::ids::{B64, TokenId};
+use crate::proto::ids::{B64, EncKey, TokenId};
 use crate::proto::record::RecordKind;
 
 use crate::seal::SealError;
@@ -48,8 +60,82 @@ pub enum Unsigned {
     Revoke,
 }
 
+/// What a rotation that makes a vault hybrid does with a surviving token
+/// that has no verified hybrid key: its holder has not run a release that
+/// registers one, or registered it before an earlier rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum NotReady {
+    /// Stop, naming the tokens. Nothing is built.
+    #[default]
+    Refuse,
+    /// Revoke them in this rotation.
+    Revoke,
+    /// Rotate without making the vault hybrid this time. For a rotation
+    /// that must not wait on anyone, as the one that follows revoking a
+    /// leaked token. Read by the caller that builds the plan: the builder
+    /// itself stops as for [`NotReady::Refuse`], and the caller builds again
+    /// with [`RotationPlan::hybrid`] off.
+    Stay,
+}
+
+/// What a rotation is asked to do beyond moving to fresh keys.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct RotationPlan<'a> {
+    /// Tokens to revoke in the batch.
+    pub revoke: &'a [TokenId],
+    pub unsigned: Unsigned,
+    /// Make the next generation hybrid. Asked for when the server accepts
+    /// hybrid generations; a vault that is already hybrid stays hybrid
+    /// whatever this says.
+    pub hybrid: bool,
+    pub not_ready: NotReady,
+    /// The vault's children record as it stands, opened, with its version:
+    /// resealed in the batch when the vault becomes hybrid. `None` when the
+    /// vault has no children record.
+    pub children: Option<(&'a ChildrenRecord, u64)>,
+}
+
+impl<'a> RotationPlan<'a> {
+    pub fn new(revoke: &'a [TokenId]) -> RotationPlan<'a> {
+        RotationPlan {
+            revoke,
+            ..RotationPlan::default()
+        }
+    }
+
+    pub fn unsigned(mut self, unsigned: Unsigned) -> Self {
+        self.unsigned = unsigned;
+        self
+    }
+
+    pub fn hybrid(mut self, hybrid: bool) -> Self {
+        self.hybrid = hybrid;
+        self
+    }
+
+    pub fn not_ready(mut self, not_ready: NotReady) -> Self {
+        self.not_ready = not_ready;
+        self
+    }
+
+    pub fn children(mut self, children: Option<(&'a ChildrenRecord, u64)>) -> Self {
+        self.children = children;
+        self
+    }
+}
+
 pub struct Rotation {
     pub request: RotationRequest,
+    /// Whether this rotation takes a classical vault to a hybrid generation.
+    pub upgrades: bool,
+    /// Tokens whose hybrid key was verified by the holder's proof and given
+    /// an owner-signed record in this rotation.
+    pub upgraded: Vec<TokenId>,
+    /// Tokens that had no verified hybrid key and were revoked
+    /// ([`NotReady::Revoke`]).
+    pub left_behind: Vec<TokenId>,
     /// Tokens that had no record and were given one ([`Unsigned::Trust`]).
     pub adopted: Vec<TokenId>,
     /// Tokens that had no record and were revoked ([`Unsigned::Revoke`]),
@@ -87,6 +173,71 @@ pub fn build_rotation_with(
     unsigned: Unsigned,
     now: i64,
 ) -> Result<Rotation, SealError> {
+    build_rotation_plan(
+        owner,
+        status,
+        descriptor,
+        current,
+        secrets,
+        configs,
+        &RotationPlan::new(revoke).unsigned(unsigned),
+        now,
+    )
+}
+
+/// The key a token's next bundle is sealed to, once checked.
+enum TokenKey {
+    /// The X25519 box key the owner signed for.
+    Box,
+    /// A hybrid key the owner already signed for.
+    Signed,
+    /// A hybrid key the holder proved; the owner signs for it now.
+    Proved,
+}
+
+/// The children record resealed for a hybrid vault: the same entries, each
+/// sealed child key opened with the box key and sealed again to the hybrid
+/// key.
+fn hybrid_children(
+    owner: &OwnerKeys,
+    record: &ChildrenRecord,
+) -> Result<ChildrenRecord, SealError> {
+    let to = owner.seal_key(true)?;
+    let mut out = ChildrenRecord::new_hybrid();
+    for child in record.children() {
+        let mode = match &child.mode {
+            ChildMode::Sealed { key_ct } => {
+                let key = owner.open_child_key(&key_ct.0, record.is_hybrid())?;
+                ChildMode::Sealed {
+                    key_ct: B64(seal_child_key(&to, &owner.vault_id(), &key)?),
+                }
+            }
+            other => other.clone(),
+        };
+        out.insert(ChildEntry::new(child.seg.clone(), child.created_at, mode))
+            .map_err(KeyError::Children)?;
+    }
+    Ok(out)
+}
+
+/// As [`build_rotation_with`], with everything a rotation can be asked for
+/// ([`RotationPlan`]): revocations, tokens without a record, and making the
+/// vault hybrid.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rotation_plan(
+    owner: &OwnerKeys,
+    status: &VaultStatus,
+    descriptor: &Descriptor,
+    current: &FullBundle,
+    secrets: &[SecretVersion],
+    configs: &[SecretVersion],
+    plan: &RotationPlan<'_>,
+    now: i64,
+) -> Result<Rotation, SealError> {
+    let (revoke, unsigned) = (plan.revoke, plan.unsigned);
+    // A hybrid vault stays hybrid: there is no way back to X25519 alone.
+    let hybrid = descriptor.is_hybrid() || plan.hybrid;
+    let upgrades = hybrid && !descriptor.is_hybrid();
     if current.generation != status.generation || descriptor.generation != status.generation {
         return Err(SealError::StaleGeneration {
             bundle: current.generation,
@@ -140,9 +291,66 @@ pub fn build_rotation_with(
         return Err(SealError::UnsignedTokens(refused));
     }
     revoke.extend(&dropped);
+
+    // A hybrid generation's bundles go to hybrid keys, and the list that
+    // names those is the server's too. Each must be one the owner signed
+    // for, or one its holder proved with the keys of the bundle its signed
+    // scope holds; the owner then signs for it. A token with neither is not
+    // ready: its holder has yet to run a release that registers a key.
+    let mut keys = Vec::with_capacity(tokens.len());
+    let (mut upgraded, mut left_behind, mut not_ready) = (Vec::new(), Vec::new(), Vec::new());
+    for t in tokens {
+        if revoke.contains(&t.token_id) {
+            continue;
+        }
+        if !hybrid {
+            keys.push((t.token_id, TokenKey::Box));
+            continue;
+        }
+        let scope = t.scope.get().ok_or_else(|| {
+            SealError::UnsupportedByClient(format!("token {} has an unknown scope", t.token_id))
+        })?;
+        match (&t.kem_pub, &t.kem_record_sig, &t.kem_proof) {
+            (Some(kem_pub), Some(sig), _) => {
+                owner
+                    .verify_token_kem_record(&t.token_id, scope.code(), kem_pub, sig)
+                    .map_err(|_| SealError::ForgedTokenRecord(t.token_id))?;
+                keys.push((t.token_id, TokenKey::Signed));
+            }
+            // A proof is keyed by the current generation's bundle, which is
+            // classical here: in a hybrid vault every token has a record.
+            (Some(kem_pub), None, Some(proof))
+                if upgrades && proof.generation == current.generation =>
+            {
+                verify_kem_proof(
+                    current,
+                    scope,
+                    &owner.vault_id(),
+                    &t.token_id,
+                    kem_pub,
+                    proof,
+                )
+                .map_err(|_| SealError::ForgedTokenKey(t.token_id))?;
+                upgraded.push(t.token_id);
+                keys.push((t.token_id, TokenKey::Proved));
+            }
+            _ => match plan.not_ready {
+                NotReady::Refuse | NotReady::Stay => not_ready.push(t.token_id),
+                NotReady::Revoke => left_behind.push(t.token_id),
+            },
+        }
+    }
+    if !not_ready.is_empty() {
+        return Err(SealError::TokensNotReady(not_ready));
+    }
+    revoke.extend(&left_behind);
     let revoke = revoke.as_slice();
 
-    let next = FullBundle::generate(status.generation + 1);
+    let next = if hybrid {
+        FullBundle::generate_hybrid(status.generation + 1)?
+    } else {
+        FullBundle::generate(status.generation + 1)
+    };
     let next_descriptor = next.descriptor(owner.vault_id(), descriptor.hash(), now);
 
     let mut rotated_secrets = Vec::with_capacity(secrets.len());
@@ -203,12 +411,39 @@ pub fn build_rotation_with(
         let scope = t.scope.get().ok_or_else(|| {
             SealError::UnsupportedByClient(format!("token {} has an unknown scope", t.token_id))
         })?;
-        let bundle = seal_for_scope(owner, &t.box_pub, &t.token_id, scope, &next)?;
+        let key = keys
+            .iter()
+            .find(|(id, _)| *id == t.token_id)
+            .map(|(_, key)| key);
+        let (holder, kem_record) = match (key, &t.kem_pub) {
+            (Some(TokenKey::Box), _) => (EncKey::X25519(t.box_pub), None),
+            (Some(TokenKey::Signed), Some(kem_pub)) => (EncKey::Hybrid(kem_pub.clone()), None),
+            (Some(TokenKey::Proved), Some(kem_pub)) => (
+                EncKey::Hybrid(kem_pub.clone()),
+                Some(owner.sign_token_kem_record(&t.token_id, scope.code(), kem_pub)),
+            ),
+            // Every surviving token was given a key above.
+            _ => return Err(SealError::TokensNotReady(vec![t.token_id])),
+        };
+        let bundle = seal_for_scope(owner, &holder, &t.token_id, scope, &next)?;
         let record = adopted
             .contains(&t.token_id)
             .then(|| owner.sign_token_record(&t.token_id, scope.code(), &t.box_pub));
-        resealed.push(ResealedBundle::new(t.token_id, bundle).with_record(record));
+        resealed.push(
+            ResealedBundle::new(t.token_id, bundle)
+                .with_record(record)
+                .with_kem_record(kem_record),
+        );
     }
+
+    // Becoming hybrid reseals the children record in the same step, so no
+    // child key is left under X25519 alone.
+    let children = match (upgrades, plan.children) {
+        (true, Some((record, version))) => {
+            Some(owner.seal_children(version + 1, &hybrid_children(owner, record)?)?)
+        }
+        _ => None,
+    };
 
     Ok(Rotation {
         request: RotationRequest::new(
@@ -220,7 +455,11 @@ pub fn build_rotation_with(
             rotated_configs,
             resealed,
             revoke.to_vec(),
-        ),
+        )
+        .with_children(children),
+        upgrades,
+        upgraded,
+        left_behind,
         adopted,
         dropped,
         new_bundle: next,
@@ -429,7 +668,10 @@ mod tests {
             open_config_record(nd, &next.name_key, &next.config_secret, &v).unwrap();
         }
 
-        let owner_full = f.owner.open_own_bundle(&r.request.owner_bundle, 2).unwrap();
+        let owner_full = f
+            .owner
+            .open_own_bundle(&r.request.owner_bundle, 2, false)
+            .unwrap();
         assert!(owner_full.matches(nd));
         assert_eq!(r.request.revoke, vec![revoked]);
         assert_eq!(r.request.tokens.len(), f.tokens.len() - 1);
@@ -440,7 +682,7 @@ mod tests {
                 .find(|(_, t)| t.id() == resealed.token_id)
                 .unwrap();
             let bundle = keys
-                .open_bundle(&resealed.bundle, &f.owner.sign_pub(), *scope, 2)
+                .open_bundle(&resealed.bundle, &f.owner.sign_pub(), *scope, 2, false)
                 .unwrap();
             assert!(bundle.matches(nd), "{scope}");
         }

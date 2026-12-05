@@ -231,7 +231,7 @@ async fn a_client_driven_rotation_moves_the_whole_vault() {
     assert!(d.follows(&old_descriptor));
     let next = v
         .owner
-        .open_own_bundle(&status.owner_bundle.unwrap(), 2)
+        .open_own_bundle(&status.owner_bundle.unwrap(), 2, false)
         .unwrap();
     assert!(next.matches(&d));
     let latest: SecretVersion = h.fetch(&v.owner, &v.secret_path("DATABASE_URL")).await;

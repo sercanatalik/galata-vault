@@ -150,7 +150,14 @@ fn inputs() -> Inputs {
         0,
         None,
         1,
-        seal_for_scope(&owner, &token.box_pub(), &token.id(), Scope::Read, &full).unwrap(),
+        seal_for_scope(
+            &owner,
+            &token.box_pub().into(),
+            &token.id(),
+            Scope::Read,
+            &full,
+        )
+        .unwrap(),
     );
     let put = PutSecretRequest::new(B64(vec![1]), B64(vec![2]), 1, 1, 0, Sig64([0; 64]));
     let delete = DeleteRecordRequest::new(B64(vec![1]), 1, 2, 0, Sig64([0; 64]));

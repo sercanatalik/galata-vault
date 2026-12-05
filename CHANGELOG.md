@@ -12,6 +12,80 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Added
+
+- **Hybrid post-quantum encryption.** A vault's values, config documents,
+  key bundles, children record and rekeyed child keys are now encrypted to
+  ML-KEM-768 combined with X25519 (age's `mlkem768x25519` recipient), so
+  ciphertext recorded today does not open when X25519 is broken. Every vault
+  this release creates is hybrid, and `gv rotate` upgrades an existing one.
+  `gv status` has an `encryption` line, `gv token ls` marks a token that is
+  not ready for the upgrade with `no hybrid key`, and `gv-web` shows both.
+
+  **What it does not cover.** Signatures are still Ed25519: descriptors,
+  records, token records and request signatures. TLS to the server and the
+  tailnet under the hosted UI are the deployment's. Ciphertext copied from
+  the server or a backup before the upgrade stays readable to whoever
+  breaks X25519; change the secrets that must outlive it.
+  [docs/threat-model.md](docs/threat-model.md) has the rows.
+
+  **What you need to do**, in this order
+  ([docs/guide.md](docs/guide.md#upgrading-a-vault-to-hybrid-post-quantum-encryption)):
+
+  1. Update the server.
+  2. Update the clients, and start each application once: a token minted
+     before this release registers its hybrid key the first time its holder
+     opens the vault.
+  3. `gv rotate` each environment. It stops, naming them, while any token
+     has no hybrid key; `gv rotate --revoke-not-ready` revokes those in the
+     rotation instead.
+
+  **An upgraded vault cannot go back.** The server refuses a rotation to a
+  classical generation after a hybrid one (`key_mismatch`), and so does a
+  client that has seen the vault hybrid, even for a correctly signed
+  descriptor. A client older than this release refuses a hybrid vault
+  ("the descriptor version is malformed", code `binding_mismatch`), so
+  update every client before rotating.
+
+### Changed
+
+- **`gv` creates only hybrid vaults**, and refuses to create one on a
+  server that does not accept them (`unsupported_by_client`, "update the
+  server"): `gv init`, `gv env add` and `gv rekey`. Existing classical
+  vaults on such a server keep working, and rotate classically.
+- **`gv rotate` takes `--revoke-not-ready`.** In the SDK the same decision
+  is `owner::NotReady`, given to `Environment::rotate_plan`; `rotate` and
+  `rotate_with` stop and name the tokens. `gv token revoke --rotate` does not wait for tokens
+  that are not ready: it leaves the vault classical that time.
+- **Enrolment is `gv-enroll v2`, and does not interoperate with v1.** The
+  host's request key is hybrid, 1216 bytes, and the code a host shows is
+  derived under a new prefix. `gv enroll` and `gv-web` must both be this
+  release or later; a side on an older release is refused with a message
+  naming the release.
+- **Formats.** Three formats gain a version 2, the hybrid form, beside
+  version 1, which is unchanged and stays in use for classical vaults: the
+  generation descriptor (2557 bytes), the bundle and the children record.
+  This release reads and writes descriptor 1 and 2, bundle 1 and 2, envelope
+  1, children 1 and 2, audit row 1 and request signature 1; a vault's
+  generation decides which, and the capabilities advertise `formats`
+  descriptor 2, bundle 2, children 2. A value in a hybrid vault is still an
+  age v1 file with envelope 1 inside, to an `mlkem768x25519` recipient.
+  Four labels are new: `gv/v1/owner-kem`, `gv/v1/token-kem`,
+  `gv/v1/token-kem-record` and `gv/v1/token-kem-proof`.
+- **The API** gains `PUT /v1/tokens/self/kem`; `RegisterTokenRequest`,
+  `TokenSummary` and `ResealedBundle` gain optional hybrid key fields,
+  `TokenSelf` gains `kem_registered`, and `RotationRequest` an optional
+  `children` ([docs/spec/http-api.md](docs/spec/http-api.md)).
+- **The server's database moves to schema 3** (four new columns on
+  `tokens`). An older server refuses a database this release has opened.
+- **Quotas and the body limit allow for hybrid ciphertext.** Every stored
+  version in a hybrid vault carries about 1.5 kB of seal, so the default
+  `max_vault_bytes` is 16 MiB (it was 4 MiB), and the request body limit a
+  server derives from its quotas is larger: it now fits the rotation that
+  makes a full vault hybrid. A configuration that sets `max_vault_bytes`
+  keeps its value and should raise it; one that sets `max_body_bytes` below
+  the new derived limit is refused at start, with the figure to use.
+
 ## [0.6.2] - 2026-12-05
 
 ### Security

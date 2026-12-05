@@ -2887,10 +2887,14 @@ fn the_enrolment_listener_serves_nothing_but_enrolment() {
     let key = HostKey::generate();
     let r = host.post(
         wire::REQUEST,
-        json!({ "v": "gv-enroll v2", "name": "app", "public": key.public() }),
+        json!({ "v": "gv-enroll v1", "name": "app", "public": key.public() }),
     );
     assert_eq!(r.status, 400, "{}", r.body);
-    assert!(r.json()["message"].as_str().unwrap().contains(wire::MARKER));
+    let message = r.json()["message"].as_str().unwrap().to_owned();
+    assert!(
+        message.contains(wire::MARKER) && message.contains(wire::SINCE),
+        "{message}"
+    );
 
     // A request is taken with no identity at all, and recorded on the host.
     let claim = host.request("datawatch", &key, None);
@@ -3803,4 +3807,66 @@ fn gv_enroll_fails_by_name_and_writes_nothing() {
         texts(&done).1
     );
     assert!(!out.exists());
+}
+
+/// Status of a mixed project: each environment's header says whether it is
+/// hybrid post-quantum or X25519, and rotating one from the interface makes
+/// that one hybrid and says what the change does not cover.
+#[test]
+fn a_mixed_project_shows_which_environments_are_hybrid() {
+    let server = Server::start();
+    let gv = Gv::new(&server.url);
+    let kit = gv.work.path().join("acme.gvkit");
+    let old = |args: &[&str], stdin: &[u8]| {
+        let out = common::gv(
+            gv.home.path(),
+            gv.work.path(),
+            args,
+            stdin,
+            &[("GV_TEST_CLASSICAL_VAULTS", "1")],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    old(
+        &[
+            "init",
+            "acme",
+            "--server",
+            &server.url,
+            "--kit",
+            kit.to_str().unwrap(),
+        ],
+        b"saved\n",
+    );
+    old(&["env", "add", "acme/dev"], b"");
+    // An environment created now is hybrid from the start.
+    gv.ok(&["env", "add", "acme/prod"], b"");
+    gv.set("acme/dev", "API_KEY", "v1");
+    let recovery = std::fs::read_to_string(kit).unwrap();
+
+    let web = Web::new(&server.url, quick());
+    let mut b = web.unsealed();
+    b.add_kit(&recovery);
+    const OLD: &str = "X25519, not post-quantum";
+    const NEW: &str = "hybrid post-quantum";
+    let head = |b: &mut Browser, env: &str| b.get(&format!("/e/{env}/tokens")).body;
+    let page = head(&mut b, "acme/dev");
+    assert!(page.contains(OLD) && !page.contains(NEW), "{page}");
+    assert!(head(&mut b, "acme/prod").contains(NEW));
+    assert!(head(&mut b, "acme").contains(OLD));
+
+    let done = b.critical("/api/rotate", json!({ "env": "acme/dev" }));
+    let message = done["message"].as_str().unwrap();
+    assert!(
+        message.contains("generation 2") && message.contains("now hybrid post-quantum"),
+        "{message}"
+    );
+    let page = head(&mut b, "acme/dev");
+    assert!(page.contains(NEW) && !page.contains(OLD), "{page}");
+    assert!(head(&mut b, "acme").contains(OLD));
+    assert_eq!(gv.get("acme/dev", "API_KEY"), "v1");
 }

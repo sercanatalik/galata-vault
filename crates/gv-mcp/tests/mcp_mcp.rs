@@ -255,7 +255,14 @@ impl Fixture {
             ttl,
             None,
             v.full.generation,
-            seal_for_scope(&v.owner, &t.box_pub(), &t.id(), bundle_scope, &v.full).unwrap(),
+            seal_for_scope(
+                &v.owner,
+                &t.box_pub().into(),
+                &t.id(),
+                bundle_scope,
+                &v.full,
+            )
+            .unwrap(),
         )
         .with_record(
             v.owner

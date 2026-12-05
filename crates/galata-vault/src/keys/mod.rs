@@ -30,6 +30,7 @@
 
 mod bundle;
 mod kdf;
+mod kem;
 mod name_key;
 mod node;
 mod owner;
@@ -41,10 +42,20 @@ mod writer;
 
 pub use bundle::{
     AppendBundle, Bundle, ConfigBundle, ConfigSecret, ConfigWriteBundle, FullBundle, NamesBundle,
-    ReadBundle, VaultSecret, random_config_secret, random_vault_secret, seal_child_key,
-    seal_for_scope, seal_owner_bundle,
+    ReadBundle, VaultSecret, kem_proof, random_config_secret, random_vault_secret, seal_child_key,
+    seal_for_scope, seal_owner_bundle, verify_kem_proof,
 };
 pub use kdf::SALT;
+pub use kem::KemSecret;
+
+/// 32 fresh random bytes for a hybrid secret.
+pub(crate) fn random_seed() -> zeroize::Zeroizing<[u8; 32]> {
+    random::random_bytes::<32>()
+}
+// `kem_seal` is used outside this module only by the enrolment exchange.
+#[cfg(feature = "cli")]
+pub(crate) use kem::kem_seal;
+pub(crate) use kem::{kem_identity, kem_recipient};
 pub use name_key::{NameContext, NameKey};
 pub use node::NodeKey;
 pub use owner::OwnerKeys;
@@ -63,6 +74,14 @@ pub enum KeyError {
     Integrity(#[from] IntegrityError),
     #[error("the sealed bundle does not open with this key")]
     Unseal,
+    #[error("a hybrid public key is not a valid ML-KEM-768 + X25519 key")]
+    BadHybridKey,
+    #[error("the proof for a token's hybrid key was not made with that token's bundle keys")]
+    Proof,
+    #[error(
+        "a hybrid generation's keys are sealed only to a hybrid key, and a classical generation's only to an X25519 key"
+    )]
+    Mode,
     #[error("the bundle is version {0}, which this client does not know")]
     UnknownVersion(u8),
     #[error("the bundle is of kind {0}, which this client does not know")]

@@ -22,11 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use crate::client::{Answer, Api, ApiError, Auth, Pre, Progress, now};
 use crate::keys::{
     Bundle, ConfigSecret, FullBundle, NodeKey, OwnerKeys, TokenKeys, VaultSecret, WriterKey,
-    seal_child_key, seal_for_scope, seal_owner_bundle,
+    kem_proof, seal_child_key, seal_for_scope, seal_owner_bundle,
 };
 use crate::proto::api::{
-    ChallengePurpose, CreateVaultRequest, ErrorCode, RegisterTokenRequest, RegisterTokenResponse,
-    ReportTokenRequest, RevokeResponse, Scope, SecretVersion, TokenSelf, VaultStatus, VersionMeta,
+    ChallengePurpose, CreateVaultRequest, ErrorCode, RegisterTokenKemRequest, RegisterTokenRequest,
+    RegisterTokenResponse, ReportTokenRequest, RevokeResponse, Scope, SecretVersion, TokenSelf,
+    VaultStatus, VersionMeta,
 };
 use crate::proto::audit::{AuditRow, ChainHead, RowStop, verify_chain, verify_rows};
 use crate::proto::children::{ChildEntry, ChildMode, ChildrenRecord};
@@ -37,8 +38,9 @@ use crate::proto::path::Segment;
 use crate::proto::pow;
 use crate::proto::record::RecordKind;
 use crate::seal::{
-    ConfigFormat, Opened, OpenedConfig, OpenedRecord, Unsigned, Writer, WrittenRecord,
-    build_rotation_with, open_config_record, open_name, open_secret, verify_listed, verify_meta,
+    ConfigFormat, NotReady, Opened, OpenedConfig, OpenedRecord, RotationPlan, Unsigned, Writer,
+    WrittenRecord, build_rotation_plan, open_config_record, open_name, open_secret, verify_listed,
+    verify_meta,
 };
 
 /// What a rotation did.
@@ -53,6 +55,13 @@ pub struct Rotated {
     /// Tokens that had no owner-signed record and were revoked
     /// ([`Unsigned::Revoke`]).
     pub dropped: Vec<TokenId>,
+    /// Whether this rotation took a classical vault to a hybrid generation.
+    pub upgraded: bool,
+    /// Whether the vault is hybrid now.
+    pub hybrid: bool,
+    /// Tokens that had registered no verified hybrid key and were revoked
+    /// ([`NotReady::Revoke`]).
+    pub left_behind: Vec<TokenId>,
 }
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +80,19 @@ pub struct DescriptorPin {
     pub generation: u32,
     /// The descriptor's hash.
     pub hash: Hash32,
+    /// The descriptor's format version: 2 is a hybrid generation, which no
+    /// later generation may follow with a lower one. A pin written before
+    /// the field existed is of a classical generation.
+    #[serde(default = "classical_version")]
+    pub version: u8,
 }
+
+fn classical_version() -> u8 {
+    crate::proto::descriptor::DESCRIPTOR_VERSION
+}
+
+/// What a descriptor that would take a hybrid vault back is refused as.
+const DOWNGRADE: &str = "descriptor version (a hybrid vault never goes back to X25519 alone)";
 
 /// What a client remembers to detect rollback: the descriptor it last
 /// verified, and the latest
@@ -296,7 +317,7 @@ fn owner_view(owner: &OwnerKeys, status: VaultStatus, label: &str) -> Result<Vie
         return Err(Error::other("the server sent no owner bundle"));
     };
     let full = owner
-        .open_own_bundle(signed, descriptor.generation)
+        .open_own_bundle(signed, descriptor.generation, descriptor.is_hybrid())
         .map_err(|e| Error::key(e, format!("{label}: the owner bundle")))?;
     if !full.matches(&descriptor) {
         return Err(fail(IntegrityError::KeyMismatch("owner bundle")));
@@ -338,7 +359,13 @@ fn token_view(token: &TokenKeys, me: TokenSelf, label: &str) -> Result<(View, Ke
     let descriptor = verify_descriptor(&me.descriptor, &token.vault_id(), &me.owner_sign_pub)
         .map_err(|e| Error::integrity(label, e))?;
     let bundle = token
-        .open_bundle(&me.bundle, &me.owner_sign_pub, scope, descriptor.generation)
+        .open_bundle(
+            &me.bundle,
+            &me.owner_sign_pub,
+            scope,
+            descriptor.generation,
+            descriptor.is_hybrid(),
+        )
         .map_err(|e| Error::key(e, format!("{label}: the token's bundle")))?;
     if !bundle.matches(&descriptor) {
         return Err(Error::integrity(
@@ -357,6 +384,24 @@ fn token_view(token: &TokenKeys, me: TokenSelf, label: &str) -> Result<(View, Ke
         },
         me.owner_sign_pub,
     ))
+}
+
+/// A token in a classical vault registers the hybrid key its bundle is to be
+/// sealed to when the owner makes the vault hybrid, with a proof keyed by
+/// the bundle it just opened. Best effort: the vault is open either way, a
+/// server that predates hybrid vaults has no such endpoint, and a token
+/// that does not register is named by the owner's rotation.
+fn register_kem(api: &Api, token: &TokenKeys, view: &View, registered: bool) {
+    if registered || view.descriptor.is_hybrid() || !api.accepts_hybrid().unwrap_or(false) {
+        return;
+    }
+    let Ok(kem_pub) = token.kem_pub() else {
+        return;
+    };
+    let Ok(proof) = kem_proof(&view.bundle, &token.vault_id(), &token.id(), &kem_pub) else {
+        return;
+    };
+    let _ = api.register_token_kem(token, &RegisterTokenKemRequest::new(kem_pub, proof));
 }
 
 /// The head just before the first row served.
@@ -380,6 +425,7 @@ impl Handle {
             descriptor: Some(DescriptorPin {
                 generation: view.descriptor.generation,
                 hash: view.descriptor.hash(),
+                version: view.descriptor.version(),
             }),
             ..Pins::default()
         };
@@ -419,7 +465,9 @@ impl Handle {
         api.require_protocol()
             .map_err(|e| Error::api(e, Some(label)))?;
         let answer = api.token_self(&token).map_err(token_refused)?;
+        let registered = answer.value.kem_registered;
         let (view, sign_pub) = token_view(&token, answer.value, label)?;
+        register_kem(api, &token, &view, registered);
         let handle = Handle::new(api, Holder::Token(Box::new(token)), label, view, sign_pub);
         handle.note_expiry(answer.expires_at);
         Ok(handle)
@@ -428,8 +476,32 @@ impl Handle {
     /// Create the vault for `key` (a proof of work when the server asks for
     /// one, signed creation, fresh generation keys) with an empty children
     /// record. `Ok(false)` if it already exists.
+    ///
+    /// A new vault is hybrid. A server that does not accept hybrid
+    /// generations is refused: a vault created classical there would hold
+    /// ciphertext a later quantum computer opens, with nothing saying so.
     pub fn create(api: &Api, key: &NodeKey, label: &str) -> Result<bool, Error> {
-        Handle::create_with_keys(api, key, label, &FullBundle::generate(1))
+        // Tests need vaults as clients before hybrid generations made them,
+        // to upgrade, rekey and list. Two latches: the `test-util` feature
+        // with debug assertions, which nothing shipped is built with, and
+        // the variable at run time.
+        #[cfg(all(feature = "test-util", debug_assertions))]
+        if std::env::var("GV_TEST_CLASSICAL_VAULTS").is_ok_and(|v| v == "1") {
+            return Handle::create_with_keys(api, key, label, &FullBundle::generate(1));
+        }
+        if !api.accepts_hybrid().map_err(|e| Error::api(e, None))? {
+            // A vault that is already there is not being created.
+            if Handle::open_owner(api, key, label).is_ok() {
+                return Ok(false);
+            }
+            return Err(Error::unsupported(format!(
+                "{label}: this server does not accept hybrid post-quantum vaults, and this \
+                 client creates no other kind; update the server"
+            )));
+        }
+        let full = FullBundle::generate_hybrid(1)
+            .map_err(|e| Error::key(e, format!("{label}: generating the vault's keys")))?;
+        Handle::create_with_keys(api, key, label, &full)
     }
 
     /// As [`Handle::create`], with generation 1's keys given. Idempotent: an
@@ -496,7 +568,7 @@ impl Handle {
             }
         }
         let vault = Handle::open_owner(api, key, label)?;
-        match vault.put_children(&ChildrenRecord::new(), Pre::Create) {
+        match vault.put_children(&ChildrenRecord::new_for(full.is_hybrid()), Pre::Create) {
             Ok(_) | Err(Error::Conflict { .. }) => Ok(true),
             Err(e) => Err(e.context(format!("{label}: the children record"))),
         }
@@ -515,6 +587,12 @@ impl Handle {
 
     pub fn api(&self) -> &Api {
         &self.api
+    }
+
+    /// Whether the vault's current generation encrypts to hybrid
+    /// (ML-KEM-768 + X25519) keys.
+    pub fn is_hybrid(&self) -> bool {
+        self.view().descriptor.is_hybrid()
     }
 
     /// The current verified generation.
@@ -675,6 +753,12 @@ impl Handle {
         if d.generation < pin.generation {
             return Err(rollback());
         }
+        // Owner-signed and linked by hash is not enough for a descriptor
+        // that would take a hybrid vault back: the signature is Ed25519, and
+        // the point of a hybrid vault is not to rest on that alone.
+        if d.version() < pin.version {
+            return Err(self.integrity(IntegrityError::KeyMismatch(DOWNGRADE)));
+        }
         if d.generation == pin.generation {
             return if d.hash() == pin.hash {
                 Ok(())
@@ -682,7 +766,7 @@ impl Handle {
                 Err(rollback())
             };
         }
-        let (mut generation, mut hash) = (pin.generation, pin.hash);
+        let (mut generation, mut hash, mut version) = (pin.generation, pin.hash, pin.version);
         for next in self.descriptors_after(pin.generation)? {
             if next.generation > d.generation {
                 break;
@@ -690,7 +774,10 @@ impl Handle {
             if next.generation != generation + 1 || next.prev_hash != hash {
                 return Err(self.integrity(IntegrityError::BindingMismatch("descriptor chain")));
             }
-            (generation, hash) = (next.generation, next.hash());
+            if next.version() < version {
+                return Err(self.integrity(IntegrityError::KeyMismatch(DOWNGRADE)));
+            }
+            (generation, hash, version) = (next.generation, next.hash(), next.version());
         }
         if generation != d.generation || hash != d.hash() {
             return Err(self.integrity(IntegrityError::BindingMismatch("descriptor chain")));
@@ -747,7 +834,9 @@ impl Handle {
             }
             Holder::Token(token) => {
                 let answer = self.api.token_self(token).map_err(token_refused)?;
+                let registered = answer.value.kem_registered;
                 let (view, sign_pub) = token_view(token, answer.value, &self.label)?;
+                register_kem(&self.api, token, &view, registered);
                 if sign_pub != self.owner_sign_pub {
                     return Err(self.integrity(IntegrityError::KeyMismatch("owner signing key")));
                 }
@@ -761,6 +850,7 @@ impl Handle {
         let pin = DescriptorPin {
             generation: view.descriptor.generation,
             hash: view.descriptor.hash(),
+            version: view.descriptor.version(),
         };
         *self.view.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(view);
         lock(&self.pins).descriptor = Some(pin);
@@ -1210,16 +1300,19 @@ impl Handle {
     /// precondition to replace it.
     pub fn children(&self) -> Result<(ChildrenRecord, Pre), Error> {
         let owner = self.owner()?;
+        // The record is of the vault's kind: a hybrid vault's opens only
+        // with the owner's hybrid key.
+        let hybrid = self.view().descriptor.is_hybrid();
         match self.api.children_get(owner) {
             Ok(a) => {
                 let blob = self.take(a);
                 let record = owner
-                    .open_children(&blob)
+                    .open_children(&blob, hybrid)
                     .map_err(|e| Error::key(e, format!("{}: the children record", self.label)))?;
                 Ok((record, Pre::Update(blob.version)))
             }
             Err(e) if e.code() == Some(ErrorCode::NotFound) => {
-                Ok((ChildrenRecord::new(), Pre::Create))
+                Ok((ChildrenRecord::new_for(hybrid), Pre::Create))
             }
             Err(e) => Err(self.server_err(e)),
         }
@@ -1275,9 +1368,12 @@ impl Handle {
     }
 
     /// Point this node's children entry for `seg` at `key`, sealed to this
-    /// vault's owner box key.
+    /// vault's owner key: the box key, or the hybrid key in a hybrid vault.
     pub fn seal_child(&self, seg: &Segment, key: &NodeKey) -> Result<(), Error> {
-        let to = self.owner()?.box_pub();
+        let to = self
+            .owner()?
+            .seal_key(self.view().descriptor.is_hybrid())
+            .map_err(|e| Error::key(e, format!("the sealed key for {seg}")))?;
         let key_ct = seal_child_key(&to, &self.vault_id, key)
             .map_err(|e| Error::key(e, format!("the sealed key for {seg}")))?;
         self.update_children(|r| {
@@ -1418,15 +1514,44 @@ impl Handle {
             .map(|r| r.generation)
     }
 
+    /// Rotate to cut off `revoke`, now: the rotation that follows revoking
+    /// a token. It makes a classical vault hybrid when every surviving
+    /// token can follow, and otherwise leaves it classical rather than
+    /// wait for holders to register a key ([`NotReady::Stay`]).
+    pub fn rotate_to_revoke(&self, revoke: &[TokenId]) -> Result<Rotated, Error> {
+        self.rotate_plan(revoke, Unsigned::Refuse, NotReady::Stay)
+    }
+
     /// [`Handle::rotate`], saying what to do with a surviving token the
     /// owner never signed a record for. Every other token's scope and box
     /// key are checked against its record before anything is sealed to it;
     /// one that does not match stops the rotation.
     pub fn rotate_with(&self, revoke: &[TokenId], unsigned: Unsigned) -> Result<Rotated, Error> {
+        self.rotate_plan(revoke, unsigned, NotReady::Refuse)
+    }
+
+    /// [`Handle::rotate_with`], saying also what to do with a surviving
+    /// token that cannot follow the vault to a hybrid generation.
+    ///
+    /// Against a server that accepts hybrid generations, rotating a
+    /// classical vault makes it hybrid: every value, bundle and child key is
+    /// resealed to ML-KEM-768 with X25519, and the children record moves in
+    /// the same step. A token follows if its holder registered a hybrid key
+    /// and proved it with the bundle it holds; one that has not yet opened
+    /// the vault with a current client has not, and stops the rotation
+    /// ([`NotReady::Refuse`]) or is revoked by it ([`NotReady::Revoke`]).
+    /// Against an older server the rotation stays classical.
+    pub fn rotate_plan(
+        &self,
+        revoke: &[TokenId],
+        unsigned: Unsigned,
+        not_ready: NotReady,
+    ) -> Result<Rotated, Error> {
         let owner = self.owner()?;
+        let mut hybrid = self.api.accepts_hybrid().map_err(|e| self.server_err(e))?;
         let v = self.view();
         let full = self.full(&v)?;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let status = self.refresh_status()?;
             if status.generation != v.descriptor.generation {
                 return Err(Error::stale(
@@ -1458,28 +1583,58 @@ impl Handle {
                 Err(Error::NotFound { .. }) => continue,
                 Err(e) => return Err(e),
             };
-            let rotation = build_rotation_with(
+            // The children record is resealed in the batch when the vault
+            // becomes hybrid; read here, so a write to it meanwhile fails
+            // the batch on its version and the next turn rebuilds.
+            let children = if hybrid && !v.descriptor.is_hybrid() {
+                match self.children()? {
+                    (record, Pre::Update(version)) => Some((record, version)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let plan = RotationPlan::new(revoke)
+                .unsigned(unsigned)
+                .hybrid(hybrid)
+                .not_ready(not_ready)
+                .children(children.as_ref().map(|(r, v)| (r, *v)));
+            let built = build_rotation_plan(
                 owner,
                 &status,
                 &v.descriptor,
                 full,
                 &secrets,
                 &configs,
-                revoke,
-                unsigned,
+                &plan,
                 now(),
-            )
-            .map_err(|e| Error::seal(e, format!("{}: preparing the rotation", self.label)))?;
+            );
+            // Tokens that cannot follow, in a rotation that must not wait
+            // for them: the vault stays classical this time.
+            if not_ready == NotReady::Stay
+                && !v.descriptor.is_hybrid()
+                && matches!(built, Err(crate::seal::SealError::TokensNotReady(_)))
+            {
+                hybrid = false;
+                continue;
+            }
+            let rotation = built
+                .map_err(|e| Error::seal(e, format!("{}: preparing the rotation", self.label)))?;
             match self.api.rotate(owner, &rotation.request) {
                 Ok(a) => {
                     return Ok(Rotated {
                         generation: self.take(a).generation,
                         adopted: rotation.adopted,
                         dropped: rotation.dropped,
+                        upgraded: rotation.upgrades,
+                        hybrid: rotation.new_descriptor.is_hybrid(),
+                        left_behind: rotation.left_behind,
                     });
                 }
                 // Someone wrote meanwhile: rebuild from the new revision.
                 Err(e) if e.code() == Some(ErrorCode::Conflict) => continue,
+                // The children record moved under the batch.
+                Err(e) if e.code() == Some(ErrorCode::VersionMismatch) => continue,
                 Err(e) => return Err(self.server_err(e)),
             }
         }
@@ -1517,9 +1672,24 @@ impl Handle {
             )));
         }
         let token = TokenKeys::generate(self.vault_id);
-        let bundle = seal_for_scope(owner, &token.box_pub(), &token.id(), scope, full)
-            .map_err(|e| Error::key(e, format!("{}: minting a {scope} token", self.label)))?;
+        let minting = |e| Error::key(e, format!("{}: minting a {scope} token", self.label));
+        // In a hybrid vault the bundle goes to the token's hybrid key, and
+        // the owner signs a record of that key as well. In a classical
+        // vault on a server that takes hybrid generations the record is
+        // signed all the same, so the token follows the vault when it
+        // becomes hybrid without its holder having to register anything.
+        let hybrid = full.is_hybrid();
+        let with_kem = hybrid || self.api.accepts_hybrid().map_err(|e| self.server_err(e))?;
+        let holder = token.seal_key(hybrid).map_err(minting)?;
+        let bundle = seal_for_scope(owner, &holder, &token.id(), scope, full).map_err(minting)?;
         let record = owner.sign_token_record(&token.id(), scope.code(), &token.box_pub());
+        let kem = if with_kem {
+            let kem_pub = token.kem_pub().map_err(minting)?;
+            let sig = owner.sign_token_kem_record(&token.id(), scope.code(), &kem_pub);
+            Some((kem_pub, sig))
+        } else {
+            None
+        };
         let request = RegisterTokenRequest::new(
             token.id(),
             token.auth_pub(),
@@ -1531,6 +1701,10 @@ impl Handle {
             bundle,
         )
         .with_record(record);
+        let request = match kem {
+            Some((kem_pub, sig)) => request.with_kem(kem_pub, sig),
+            None => request,
+        };
         let answer = self
             .api
             .register_token(owner, &request)
@@ -1640,6 +1814,7 @@ mod tests {
             descriptor: Some(DescriptorPin {
                 generation: 2,
                 hash: Hash32([7; 32]),
+                version: 2,
             }),
             ..Pins::default()
         };

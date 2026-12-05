@@ -111,11 +111,26 @@ fn envelopes(op: &str, i: Inputs<'_>) -> Step<Outcome> {
         "open" => {
             let secret = Zeroizing::new(i.arr::<32>("secret_key")?);
             let (ctx, name, ct) = (context(i)?, i.str("name")?, i.hex("value_ct")?);
+            // `"hybrid": true`: the key is a hybrid generation's seed.
+            let hybrid = i.0.get("hybrid").and_then(Value::as_bool).unwrap_or(false);
+            let key = |e: crate::keys::KeyError| Outcome::runner_error(e.to_string());
             let opened = match i.str("open_as")? {
-                "secret" => open_value(&VaultSecret::from_bytes(secret), &ctx, name, &ct)
-                    .map(|o| (o.value, None)),
-                _ => open_config(&ConfigSecret::from_bytes(secret), &ctx, name, &ct)
-                    .map(|o| (o.body, Some(o.format.as_str()))),
+                "secret" => {
+                    let secret = if hybrid {
+                        VaultSecret::hybrid(secret).map_err(key)?
+                    } else {
+                        VaultSecret::from_bytes(secret)
+                    };
+                    open_value(&secret, &ctx, name, &ct).map(|o| (o.value, None))
+                }
+                _ => {
+                    let secret = if hybrid {
+                        ConfigSecret::hybrid(secret).map_err(key)?
+                    } else {
+                        ConfigSecret::from_bytes(secret)
+                    };
+                    open_config(&secret, &ctx, name, &ct).map(|o| (o.body, Some(o.format.as_str())))
+                }
             };
             match opened {
                 Ok((body, format)) => {

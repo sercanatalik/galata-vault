@@ -38,11 +38,11 @@ mod sqlite;
 pub use journal::{CommitHook, JournalOp, JournalRecord};
 pub use sqlite::{SqliteStore, StoreConfig};
 
-use crate::proto::api::{Limits, RotationRequest, Scope, SignedBundle};
+use crate::proto::api::{KemProof, Limits, RotationRequest, Scope, SignedBundle};
 use crate::proto::audit::{Actor, AuditEvent, AuditRow, ChainHead};
 use crate::proto::children::ChildrenBlob;
 use crate::proto::descriptor::SignedDescriptor;
-use crate::proto::ids::{Hash32, Key32, NameHmac, Sig64, TokenId, VaultId};
+use crate::proto::ids::{Hash32, KemPub, Key32, NameHmac, Sig64, TokenId, VaultId};
 
 pub type VaultPk = i64;
 
@@ -94,6 +94,13 @@ pub struct TokenRow {
     pub allow_list: Option<Vec<NameHmac>>,
     /// The owner's signature over the scope and `box_pub`, if it gave one.
     pub record_sig: Option<Sig64>,
+    /// The token's hybrid key, if it has one on record.
+    pub kem_pub: Option<KemPub>,
+    /// The owner's signature over the scope and `kem_pub`.
+    pub kem_record_sig: Option<Sig64>,
+    /// The holder's proof for `kem_pub`, while the owner has not signed for
+    /// it.
+    pub kem_proof: Option<KemProof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +114,8 @@ pub struct NewToken {
     pub generation: u32,
     pub allow_list: Option<Vec<NameHmac>>,
     pub record_sig: Option<Sig64>,
+    pub kem_pub: Option<KemPub>,
+    pub kem_record_sig: Option<Sig64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +282,17 @@ pub trait Store: Send + Sync {
         ctx: Ctx,
         limits: &Limits,
     ) -> Result<TokenRow, StoreError>;
+    /// A token registers its own hybrid key with a proof. Once only:
+    /// [`StoreError::Conflict`] if the owner has signed for a hybrid key of
+    /// this token, or the token already has one with a proof for the
+    /// vault's current generation.
+    fn set_token_kem(
+        &self,
+        pk: VaultPk,
+        id: &TokenId,
+        kem_pub: &KemPub,
+        proof: &KemProof,
+    ) -> Result<(), StoreError>;
     fn token_by_id(&self, id: &TokenId) -> Result<Option<TokenRow>, StoreError>;
     fn tokens(&self, pk: VaultPk) -> Result<Vec<TokenRow>, StoreError>;
     /// Critical: journaled before commit.

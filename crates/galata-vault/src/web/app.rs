@@ -2149,8 +2149,10 @@ impl Ctx<'_> {
                 Done::said(message)
             }
             Op::Rotate { env } => {
-                let generation = self.open(&env)?.rotate()?;
-                Done::said(format!("rotated {env} to generation {generation}"))
+                let rotated = self
+                    .open(&env)?
+                    .rotate_with(crate::owner::Unsigned::Refuse)?;
+                Done::said(pages::rotated_message(&env.to_string(), &rotated))
             }
             Op::DeleteEnv { env, recursive } => {
                 let removal = self.s.owner.env_remove(&env, recursive)?;

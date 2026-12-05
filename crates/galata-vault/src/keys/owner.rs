@@ -1,29 +1,32 @@
 //! A node's owner keys: Ed25519 for signing requests, descriptors, bundles
 //! and the children record; X25519 for opening the owner bundle, sealed child
-//! keys and the children record.
+//! keys and the children record of a classical vault, and a hybrid
+//! ML-KEM-768 + X25519 key for the same in a hybrid one.
 
 use crate::proto::api::{
-    OWNER_SCOPE_CODE, OWNER_TOKEN_ID, bundle_signing_input, token_record_signing_input,
-    verify_token_record,
+    OWNER_SCOPE_CODE, OWNER_TOKEN_ID, bundle_signing_input, token_kem_record_signing_input,
+    token_record_signing_input, verify_token_kem_record, verify_token_record,
 };
 use crate::proto::children::{ChildrenBlob, ChildrenRecord, children_signing_input};
 use crate::proto::descriptor::{Descriptor, SignedDescriptor};
 use crate::proto::frame::label;
-use crate::proto::ids::{B64, Key32, Sig64, TokenId, VaultId};
+use crate::proto::ids::{B64, EncKey, KemPub, Key32, Sig64, TokenId, VaultId};
 use crate::proto::integrity::IntegrityError;
 use crate::proto::sig::{SigActor, SigParams, SignedRequest, signing_input};
 use ed25519_dalek::{Signer, SigningKey};
 use zeroize::Zeroizing;
 
 use crate::keys::KeyError;
-use crate::keys::bundle::{Binding, FullBundle, open_bundle, open_child_key, seal_bytes};
+use crate::keys::bundle::{Binding, FullBundle, Opener, open_bundle, open_child_key, seal_bytes};
 use crate::keys::kdf::{derive32, info};
+use crate::keys::kem::KemSecret;
 use crate::keys::node::NodeKey;
 use crate::keys::random::random_bytes;
 
 pub struct OwnerKeys {
     signing: SigningKey,
     boxing: crypto_box::SecretKey,
+    kem: KemSecret,
     sign_pub: Key32,
     box_pub: Key32,
     vault_id: VaultId,
@@ -43,9 +46,11 @@ impl OwnerKeys {
         let signing = SigningKey::from_bytes(&sign_seed);
         let box_secret = derive32(node.as_bytes(), &info(label::OWNER_BOX, &[]));
         let boxing = crypto_box::SecretKey::from_bytes(*box_secret);
+        let kem = KemSecret::from_bytes(derive32(node.as_bytes(), &info(label::OWNER_KEM, &[])));
         let sign_pub = Key32(signing.verifying_key().to_bytes());
         let box_pub = Key32(*boxing.public_key().as_bytes());
         OwnerKeys {
+            kem,
             vault_id: VaultId::from_owner_sign_pub(&sign_pub),
             signing,
             boxing,
@@ -64,6 +69,30 @@ impl OwnerKeys {
 
     pub fn box_pub(&self) -> Key32 {
         self.box_pub
+    }
+
+    /// The owner's hybrid public key: what its bundle, child keys and
+    /// children record are sealed to in a hybrid vault.
+    pub fn kem_pub(&self) -> Result<KemPub, KeyError> {
+        self.kem.public()
+    }
+
+    /// The key this owner's own material is sealed to in a vault of this
+    /// kind.
+    pub fn seal_key(&self, hybrid: bool) -> Result<EncKey, KeyError> {
+        Ok(if hybrid {
+            EncKey::Hybrid(self.kem_pub()?)
+        } else {
+            EncKey::X25519(self.box_pub)
+        })
+    }
+
+    fn opener(&self, hybrid: bool) -> Opener<'_> {
+        if hybrid {
+            Opener::Kem(&self.kem)
+        } else {
+            Opener::Box(&self.boxing)
+        }
     }
 
     pub(crate) fn sign(&self, message: &[u8]) -> Sig64 {
@@ -138,12 +167,48 @@ impl OwnerKeys {
         )
     }
 
+    /// Sign a token's hybrid key record: its scope and the hybrid key its
+    /// bundle is sealed to.
+    pub fn sign_token_kem_record(
+        &self,
+        token_id: &TokenId,
+        scope_code: u8,
+        kem_pub: &KemPub,
+    ) -> Sig64 {
+        self.sign(&token_kem_record_signing_input(
+            &self.vault_id,
+            token_id,
+            scope_code,
+            kem_pub,
+        ))
+    }
+
+    /// Check a hybrid key record this owner is said to have signed.
+    pub fn verify_token_kem_record(
+        &self,
+        token_id: &TokenId,
+        scope_code: u8,
+        kem_pub: &KemPub,
+        sig: &Sig64,
+    ) -> Result<(), IntegrityError> {
+        verify_token_kem_record(
+            &self.sign_pub(),
+            &self.vault_id,
+            token_id,
+            scope_code,
+            kem_pub,
+            sig,
+        )
+    }
+
     /// Open this vault's owner bundle for `generation`: the signature first,
-    /// then the seal, then the binding.
+    /// then the seal, then the binding. `hybrid` is the generation's kind,
+    /// from its verified descriptor.
     pub fn open_own_bundle(
         &self,
         signed: &crate::proto::api::SignedBundle,
         generation: u32,
+        hybrid: bool,
     ) -> Result<FullBundle, KeyError> {
         signed.verify(
             &self.sign_pub,
@@ -153,7 +218,7 @@ impl OwnerKeys {
             generation,
         )?;
         open_bundle(
-            &self.boxing,
+            self.opener(hybrid),
             &signed.sealed.0,
             &Binding {
                 vault_id: self.vault_id,
@@ -164,32 +229,45 @@ impl OwnerKeys {
         .into_full()
     }
 
-    /// Open a child key sealed to this owner by a re-root.
-    pub fn open_child_key(&self, sealed: &[u8]) -> Result<NodeKey, KeyError> {
-        open_child_key(&self.boxing, sealed, &self.vault_id)
+    /// Open a child key sealed to this owner by a re-root. `hybrid` is the
+    /// kind of the children record that carried it.
+    pub fn open_child_key(&self, sealed: &[u8], hybrid: bool) -> Result<NodeKey, KeyError> {
+        open_child_key(self.opener(hybrid), sealed, &self.vault_id)
     }
 
-    /// Seal and sign the children record at `version`.
+    /// Seal and sign the children record at `version`. The record's own
+    /// version says which key it is sealed to: the box key for a classical
+    /// record, the hybrid key for a hybrid one.
     pub fn seal_children(
         &self,
         version: u64,
         record: &ChildrenRecord,
     ) -> Result<ChildrenBlob, KeyError> {
         let plain = Zeroizing::new(record.to_bytes().map_err(KeyError::Children)?);
-        let ct = seal_bytes(&self.box_pub, &plain)?;
+        let ct = seal_bytes(&self.seal_key(record.is_hybrid())?, &plain)?;
         let sig = self.sign(&children_signing_input(&self.vault_id, version, &ct));
         Ok(ChildrenBlob::new(version, B64(ct), sig))
     }
 
     /// Verify the children record's signature, then open and parse it.
-    pub fn open_children(&self, blob: &ChildrenBlob) -> Result<ChildrenRecord, KeyError> {
+    ///
+    /// `hybrid` is the vault's kind, from its verified descriptor. A hybrid
+    /// vault's record opens only with the hybrid key and must say it is
+    /// hybrid; a classical record in a hybrid vault is refused.
+    pub fn open_children(
+        &self,
+        blob: &ChildrenBlob,
+        hybrid: bool,
+    ) -> Result<ChildrenRecord, KeyError> {
         blob.verify(&self.vault_id, &self.sign_pub)?;
-        let plain = Zeroizing::new(
-            self.boxing
-                .unseal(&blob.ct.0)
-                .map_err(|_| KeyError::Unseal)?,
-        );
-        ChildrenRecord::parse(&plain).map_err(KeyError::Children)
+        let plain = self.opener(hybrid).open(&blob.ct.0)?;
+        let record = ChildrenRecord::parse(&plain).map_err(KeyError::Children)?;
+        if record.is_hybrid() != hybrid {
+            return Err(KeyError::Children(
+                crate::proto::children::ChildrenError::Version(record.v),
+            ));
+        }
+        Ok(record)
     }
 }
 
@@ -298,17 +376,17 @@ mod tests {
             ))
             .unwrap();
         let blob = owner.seal_children(4, &record).unwrap();
-        assert_eq!(owner.open_children(&blob).unwrap(), record);
+        assert_eq!(owner.open_children(&blob, false).unwrap(), record);
         // A forged version, or a record signed by anyone else, is refused.
         let mut bumped = blob.clone();
         bumped.version = 5;
-        assert!(owner.open_children(&bumped).is_err());
+        assert!(owner.open_children(&bumped, false).is_err());
         let forger = NodeKey::generate().owner();
         let forged = ChildrenBlob::new(
             blob.version,
             blob.ct.clone(),
             forger.seal_children(4, &record).unwrap().sig,
         );
-        assert!(owner.open_children(&forged).is_err());
+        assert!(owner.open_children(&forged, false).is_err());
     }
 }

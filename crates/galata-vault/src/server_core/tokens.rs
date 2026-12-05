@@ -3,7 +3,8 @@
 
 use crate::backend::NewToken;
 use crate::proto::api::{
-    ErrorCode, RegisterTokenRequest, RegisterTokenResponse, Scope, TokenSelf, verify_token_record,
+    AGE_HEADER, ErrorCode, RegisterTokenKemRequest, RegisterTokenRequest, RegisterTokenResponse,
+    Scope, TokenSelf, verify_token_kem_record, verify_token_record,
 };
 use crate::proto::audit::AuditAction;
 
@@ -69,6 +70,39 @@ pub(crate) fn register(
         core.refuse(caller, AuditAction::TokenMint, None);
         return Err(e.into());
     }
+    // The token's hybrid key travels with the owner's record of it, and a
+    // record that does not verify is refused like the other.
+    match (&r.kem_pub, &r.kem_record_sig) {
+        (Some(kem_pub), Some(sig)) => {
+            if let Err(e) = verify_token_kem_record(
+                &caller.vault.owner_sign_pub,
+                &caller.vault.vault_id,
+                &r.token_id,
+                r.scope.code(),
+                kem_pub,
+                sig,
+            ) {
+                core.refuse(caller, AuditAction::TokenMint, None);
+                return Err(e.into());
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(CoreError::invalid(
+                "a token's hybrid key and the owner's record of it are sent together",
+            ));
+        }
+    }
+    // In a hybrid generation the bundle is sealed to that key: a token
+    // without one, or with a bundle that is not an age file, has nothing a
+    // hybrid generation may hold.
+    if caller.descriptor()?.is_hybrid()
+        && (r.kem_pub.is_none() || !r.bundle.sealed.0.starts_with(AGE_HEADER))
+    {
+        return Err(CoreError::invalid(
+            "a token in a hybrid vault is registered with its hybrid key, and its bundle sealed to it",
+        ));
+    }
     let now = core.now();
     let token = NewToken {
         token_id: r.token_id,
@@ -80,6 +114,8 @@ pub(crate) fn register(
         generation: r.generation,
         allow_list: r.allow_list,
         record_sig: r.record_sig,
+        kem_pub: r.kem_pub,
+        kem_record_sig: r.kem_record_sig,
     };
     let limits = core.policy().limits;
     let row = core
@@ -97,7 +133,17 @@ pub(crate) fn whoami(caller: &Caller) -> Result<CoreResponse, CoreError> {
             "the owner has no token; use GET /v1/vault for the owner bundle",
         ));
     };
-    let me = TokenSelf::new(
+    CoreResponse::json(200, &token_self(caller, t, None))
+}
+
+/// What a token is told about itself. `kem_registered` is given by a
+/// registration that just succeeded, and read from the row otherwise.
+fn token_self(
+    caller: &Caller,
+    t: &crate::backend::TokenRow,
+    registered: Option<bool>,
+) -> TokenSelf {
+    TokenSelf::new(
         t.token_id,
         caller.vault.vault_id,
         t.scope,
@@ -106,6 +152,40 @@ pub(crate) fn whoami(caller: &Caller) -> Result<CoreResponse, CoreError> {
         caller.vault.owner_sign_pub,
         caller.vault.descriptor.clone(),
         t.bundle.clone(),
-    );
-    CoreResponse::json(200, &me)
+    )
+    .with_kem_registered(registered.unwrap_or_else(|| kem_settled(t, caller.vault.generation)))
+}
+
+/// Whether the hybrid key on record for a token still counts: the owner
+/// signed for it, or its holder proved it for the current generation.
+fn kem_settled(t: &crate::backend::TokenRow, generation: u32) -> bool {
+    t.kem_record_sig.is_some()
+        || (t.kem_pub.is_some() && t.kem_proof.is_some_and(|p| p.generation == generation))
+}
+
+/// `PUT /v1/tokens/self/kem`: a token registers the hybrid key its bundle
+/// is to be sealed to once the vault is hybrid, with a proof keyed by the
+/// bundle it holds. The core cannot check the proof (it holds no bundle
+/// key); the owner does, before it seals anything to the key. Once only.
+/// Answers as `GET /v1/tokens/self` does, with `kem_registered` set.
+pub(crate) fn register_kem(
+    core: &Core,
+    caller: &Caller,
+    body: &[u8],
+) -> Result<CoreResponse, CoreError> {
+    let Principal::Token(t) = &caller.principal else {
+        return Err(CoreError::invalid(
+            "the owner derives its own hybrid key; only a token registers one",
+        ));
+    };
+    let r: RegisterTokenKemRequest = json(body, "hybrid key registration")?;
+    if r.proof.generation != caller.vault.generation {
+        return Err(CoreError::new(
+            ErrorCode::StaleGeneration,
+            "the proof is for another generation than the vault's current one",
+        ));
+    }
+    core.store()
+        .set_token_kem(caller.vault.pk, &t.token_id, &r.kem_pub, &r.proof)?;
+    CoreResponse::json(200, &token_self(caller, t, Some(true)))
 }

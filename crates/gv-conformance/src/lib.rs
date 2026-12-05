@@ -13,9 +13,13 @@
 use std::sync::{Arc, Mutex};
 
 use galata_vault::client::{Api, ApiError, Auth, Method, Pre, Reply, Request, Transport};
-use galata_vault::keys::{NodeKey, TokenKeys};
+use galata_vault::keys::{
+    FullBundle, NodeKey, TokenKeys, kem_proof, seal_for_scope, seal_owner_bundle,
+};
+use galata_vault::owner::{NotReady, Unsigned};
 use galata_vault::proto::api::{
-    Capabilities, ErrorCode, PROTOCOL, PutSecretRequest, Scope, SecretList, VersionList,
+    Capabilities, ErrorCode, PROTOCOL, PutSecretRequest, RegisterTokenKemRequest,
+    RegisterTokenRequest, RotationRequest, Scope, SecretList, VersionList,
 };
 use galata_vault::proto::ids::NameHmac;
 use galata_vault::proto::record::RecordKind;
@@ -1041,6 +1045,254 @@ fn c18_token_records(cx: &Ctx<'_>) -> Step<String> {
     Ok("each token's owner-signed record is returned with the token list, before and after a rotation".into())
 }
 
+/// Whether the server accepts hybrid generations; the hybrid cases are
+/// skipped against one that does not.
+fn hybrid_server(cx: &Ctx<'_>) -> Step<()> {
+    match cx.api.accepts_hybrid() {
+        Ok(true) => Ok(()),
+        Ok(false) => skip("the capabilities do not advertise the hybrid formats"),
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+fn status_of(cx: &Ctx<'_>, v: &Vault) -> Step<galata_vault::proto::api::VaultStatus> {
+    cx.api
+        .status(Auth::Owner(&v.owner()))
+        .map(|a| a.value)
+        .map_err(|e| Verdict::Fail(e.to_string()))
+}
+
+fn c19_hybrid_creation(cx: &Ctx<'_>) -> Step<String> {
+    hybrid_server(cx)?;
+    let v = cx.vault()?;
+    if !v.raw.is_hybrid() {
+        return fail(
+            "a vault created against a server that accepts hybrid generations is not hybrid",
+        );
+    }
+    let owner = v.owner();
+    let (index, body) = v.record("K", b"value", 1)?;
+    cx.api
+        .put(
+            Auth::Owner(&owner),
+            RecordKind::Secret,
+            &index,
+            &body,
+            Pre::Create,
+        )
+        .map_err(|e| Verdict::Fail(format!("writing to a hybrid vault: {e}")))?;
+    let token = cx.mint(&v, Scope::Read)?;
+    // The token is listed with its hybrid key and the owner's record of it.
+    let status = status_of(cx, &v)?;
+    let entry = status
+        .tokens
+        .as_ref()
+        .and_then(|ts| ts.iter().find(|t| t.token_id == token.id()))
+        .ok_or(Verdict::Fail("the minted token is not listed".into()))?;
+    let (Some(kem_pub), Some(sig)) = (&entry.kem_pub, &entry.kem_record_sig) else {
+        return fail("a token of a hybrid vault is listed without its hybrid key or its record");
+    };
+    owner
+        .verify_token_kem_record(&entry.token_id, Scope::Read.code(), kem_pub, sig)
+        .map_err(|_| Verdict::Fail("the token's hybrid key record does not verify".into()))?;
+    let reader = RawVault::open_token(&cx.api, token, "conformance")
+        .map_err(|e| Verdict::Fail(format!("the token opening a hybrid vault: {e}")))?;
+    match reader.get("K", None) {
+        Ok((1, o)) if o.value.as_slice() == b"value" => Ok(
+            "a new vault is hybrid; its token is registered with a signed hybrid key and reads through it"
+                .into(),
+        ),
+        other => fail(format!("the token reads {:?}", other.map(|(v, _)| v))),
+    }
+}
+
+fn c20_upgrade_rotation(cx: &Ctx<'_>) -> Step<String> {
+    hybrid_server(cx)?;
+    let key = NodeKey::generate();
+    RawVault::create_classical(&cx.api, &key, "conformance")
+        .map_err(|e| Verdict::Fail(format!("creating a classical vault: {e}")))?;
+    cx.created.lock().unwrap().push(key.clone());
+    let raw = RawVault::open_owner(&cx.api, &key, "conformance")
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    let v = Vault { key, raw };
+    if v.raw.is_hybrid() {
+        return fail("a vault created with X25519 keys came back hybrid");
+    }
+    let (index, body) = v.record("K", b"value", 1)?;
+    cx.api
+        .put(
+            Auth::Owner(&v.owner()),
+            RecordKind::Secret,
+            &index,
+            &body,
+            Pre::Create,
+        )
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    let token = cx.mint(&v, Scope::Read)?;
+    let done = v
+        .raw
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .map_err(|e| Verdict::Fail(format!("the rotation that makes the vault hybrid: {e}")))?;
+    if !(done.upgraded && done.hybrid && done.generation == 2) {
+        return fail(format!("the rotation reported {done:?}"));
+    }
+    let status = status_of(cx, &v)?;
+    if !status.descriptor.claims_hybrid() {
+        return fail("the descriptor served after the rotation is not version 2");
+    }
+    let reader = RawVault::open_token(&cx.api, token, "conformance")
+        .map_err(|e| Verdict::Fail(format!("the token after the rotation: {e}")))?;
+    match reader.get("K", None) {
+        Ok((1, o)) if o.value.as_slice() == b"value" && reader.is_hybrid() => Ok(
+            "one rotation took a classical vault to a hybrid generation 2; its token reads version 1 under the hybrid keys"
+                .into(),
+        ),
+        other => fail(format!("the token reads {:?}", other.map(|(v, _)| v))),
+    }
+}
+
+fn c21_token_kem_registration(cx: &Ctx<'_>) -> Step<String> {
+    hybrid_server(cx)?;
+    let key = NodeKey::generate();
+    RawVault::create_classical(&cx.api, &key, "conformance")
+        .map_err(|e| Verdict::Fail(format!("creating a classical vault: {e}")))?;
+    cx.created.lock().unwrap().push(key.clone());
+    let owner = key.owner();
+    let status = cx
+        .api
+        .status(Auth::Owner(&owner))
+        .map_err(|e| Verdict::Fail(e.to_string()))?
+        .value;
+    let full = owner
+        .open_own_bundle(
+            status
+                .owner_bundle
+                .as_ref()
+                .ok_or(Verdict::Fail("the owner was not sent its bundle".into()))?,
+            1,
+            false,
+        )
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    // A token as a client before hybrid vaults registered it: no hybrid key.
+    let token = TokenKeys::generate(owner.vault_id());
+    let bundle = seal_for_scope(
+        &owner,
+        &token.box_pub().into(),
+        &token.id(),
+        Scope::Read,
+        &full,
+    )
+    .map_err(|e| Verdict::Fail(e.to_string()))?;
+    let request = RegisterTokenRequest::new(
+        token.id(),
+        token.auth_pub(),
+        token.box_pub(),
+        Scope::Read,
+        0,
+        None,
+        1,
+        bundle,
+    )
+    .with_record(owner.sign_token_record(&token.id(), Scope::Read.code(), &token.box_pub()));
+    cx.api
+        .register_token(&owner, &request)
+        .map_err(|e| Verdict::Fail(format!("registering a token: {e}")))?;
+    let me = cx
+        .api
+        .token_self(&token)
+        .map_err(|e| Verdict::Fail(e.to_string()))?
+        .value;
+    if me.kem_registered {
+        return fail("a token with no hybrid key is told it has one registered");
+    }
+    let held = token
+        .open_bundle(&me.bundle, &owner.sign_pub(), Scope::Read, 1, false)
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    let kem_pub = token.kem_pub().map_err(|e| Verdict::Fail(e.to_string()))?;
+    let proof = kem_proof(&held, &owner.vault_id(), &token.id(), &kem_pub)
+        .map_err(|e| Verdict::Fail(e.to_string()))?;
+    let body = RegisterTokenKemRequest::new(kem_pub.clone(), proof);
+    // The owner has no token to register a key for.
+    let raw = serde_json::to_vec(&body).map_err(|e| Verdict::Fail(e.to_string()))?;
+    expect_refusal(
+        cx.call(
+            Method::Put,
+            "/v1/tokens/self/kem",
+            Some(&raw),
+            Auth::Owner(&owner),
+            None,
+        ),
+        400,
+        "invalid_request",
+        "an owner-signed hybrid key registration",
+    )?;
+    let after = cx
+        .api
+        .register_token_kem(&token, &body)
+        .map_err(|e| Verdict::Fail(format!("the token registering its hybrid key: {e}")))?
+        .value;
+    if !after.kem_registered {
+        return fail("the registration was accepted and kem_registered is still false");
+    }
+    expect_refusal(
+        cx.api.register_token_kem(&token, &body),
+        409,
+        "conflict",
+        "a second registration",
+    )?;
+    let status = cx
+        .api
+        .status(Auth::Owner(&owner))
+        .map_err(|e| Verdict::Fail(e.to_string()))?
+        .value;
+    let entry = status
+        .tokens
+        .as_ref()
+        .and_then(|ts| ts.iter().find(|t| t.token_id == token.id()))
+        .ok_or(Verdict::Fail("the token is not listed".into()))?;
+    if entry.kem_pub.as_ref() != Some(&kem_pub) || entry.kem_proof != Some(proof) {
+        return fail("the owner's token list does not carry the registered key and its proof");
+    }
+    if entry.kem_record_sig.is_some() {
+        return fail("the server lists an owner record the owner never sent");
+    }
+    Ok("a token registers its hybrid key with a proof once; the owner is listed both, and a second registration is 409 conflict".into())
+}
+
+fn c22_no_downgrade(cx: &Ctx<'_>) -> Step<String> {
+    hybrid_server(cx)?;
+    let v = cx.vault()?;
+    let owner = v.owner();
+    let status = status_of(cx, &v)?;
+    let current = v.raw.descriptor();
+    // Owner-signed, linked by hash and complete (the vault is empty): a
+    // classical generation 2 after a hybrid generation 1.
+    let batch = |next: &FullBundle| -> Step<RotationRequest> {
+        let descriptor = next.descriptor(owner.vault_id(), current.hash(), now());
+        Ok(RotationRequest::new(
+            1,
+            status.revision,
+            owner.sign_descriptor(&descriptor),
+            seal_owner_bundle(&owner, next).map_err(|e| Verdict::Fail(e.to_string()))?,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ))
+    };
+    expect_refusal(
+        cx.api.rotate(&owner, &batch(&FullBundle::generate(2))?),
+        422,
+        "key_mismatch",
+        "a classical successor of a hybrid generation",
+    )?;
+    let hybrid = FullBundle::generate_hybrid(2).map_err(|e| Verdict::Fail(e.to_string()))?;
+    cx.api
+        .rotate(&owner, &batch(&hybrid)?)
+        .map_err(|e| Verdict::Fail(format!("the hybrid successor: {e}")))?;
+    Ok("a classical successor of a hybrid generation is 422 key_mismatch; the hybrid successor is accepted".into())
+}
+
 fn c17_children(cx: &Ctx<'_>) -> Step<String> {
     let v = cx.vault()?;
     let read = cx.mint(&v, Scope::Read)?;
@@ -1185,6 +1437,30 @@ pub fn cases() -> Vec<Case> {
             anchor: "signatures.md#4.1",
             title: "token records are kept and returned",
             run: c18_token_records,
+        },
+        Case {
+            id: "C19",
+            anchor: "protocol.md#2",
+            title: "a hybrid vault is created",
+            run: c19_hybrid_creation,
+        },
+        Case {
+            id: "C20",
+            anchor: "protocol.md#8.1",
+            title: "a rotation makes a vault hybrid",
+            run: c20_upgrade_rotation,
+        },
+        Case {
+            id: "C21",
+            anchor: "protocol.md#4.3",
+            title: "a token registers its hybrid key once",
+            run: c21_token_kem_registration,
+        },
+        Case {
+            id: "C22",
+            anchor: "protocol.md#8.1",
+            title: "a hybrid vault does not rotate back",
+            run: c22_no_downgrade,
         },
     ]
 }

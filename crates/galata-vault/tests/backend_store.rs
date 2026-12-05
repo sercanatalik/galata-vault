@@ -5,12 +5,12 @@ use galata_vault::backend::{
     RecordWrite, SpentKind, SqliteStore, Store, StoreConfig, StoreError, VaultRow,
 };
 use galata_vault::proto::api::{
-    Limits, ResealedBundle, RotatedVersion, RotationRequest, Scope, SignedBundle,
+    KemProof, Limits, ResealedBundle, RotatedVersion, RotationRequest, Scope, SignedBundle,
 };
 use galata_vault::proto::audit::{Actor, AuditAction, AuditEvent, AuditResult, verify_chain};
 use galata_vault::proto::children::ChildrenBlob;
 use galata_vault::proto::descriptor::SignedDescriptor;
-use galata_vault::proto::ids::{B64, Hash32, Key32, NameHmac, Sig64, TokenId, VaultId};
+use galata_vault::proto::ids::{B64, Hash32, KemPub, Key32, NameHmac, Sig64, TokenId, VaultId};
 use tempfile::TempDir;
 
 const T0: i64 = 1_757_500_000;
@@ -91,6 +91,8 @@ fn token(seed: u8, scope: Scope, generation: u32, expires_at: i64) -> NewToken {
         generation,
         allow_list: None,
         record_sig: None,
+        kem_pub: None,
+        kem_record_sig: None,
     }
 }
 
@@ -155,12 +157,12 @@ fn refuses_a_database_a_newer_binary_migrated() {
         .unwrap();
     c.execute_batch(
         "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
-         INSERT INTO schema_migrations VALUES (1, 0), (2, 0), (3, 0);",
+         INSERT INTO schema_migrations VALUES (1, 0), (2, 0), (3, 0), (4, 0);",
     )
     .unwrap();
     drop(c);
     let err = SqliteStore::open(StoreConfig::new(&path)).err().unwrap();
-    assert_eq!(err, StoreError::NewerSchema { found: 3, known: 2 });
+    assert_eq!(err, StoreError::NewerSchema { found: 4, known: 3 });
     assert!(err.to_string().contains("newer"));
 }
 
@@ -587,6 +589,107 @@ fn a_token_record_is_kept_set_by_a_rotation_and_never_cleared_by_one() {
     assert_eq!(record(9), Some(sig(61)));
 }
 
+fn kem(n: u8) -> KemPub {
+    KemPub::from_slice(&[n; KemPub::LEN]).unwrap()
+}
+
+#[test]
+fn a_token_registers_its_hybrid_key_once_and_a_rotation_keeps_the_owners_record() {
+    let (_d, store) = open();
+    let (pk, mut request) = rotation_fixture(&store);
+    let id = TokenId([8; 16]);
+    let row = || store.token_by_id(&id).unwrap().unwrap();
+    assert_eq!((row().kem_pub, row().kem_proof), (None, None));
+
+    // The holder's registration is kept with its proof.
+    let proof = KemProof::new(1, Hash32([3; 32]));
+    store.set_token_kem(pk, &id, &kem(1), &proof).unwrap();
+    assert_eq!(
+        (row().kem_pub, row().kem_proof),
+        (Some(kem(1)), Some(proof))
+    );
+    // Once: a second key for the same generation is refused, and nothing
+    // changes.
+    assert_eq!(
+        store.set_token_kem(pk, &id, &kem(2), &KemProof::new(1, Hash32([4; 32]))),
+        Err(StoreError::Conflict)
+    );
+    assert_eq!(row().kem_pub, Some(kem(1)));
+    // A token of another vault, or none, is not found.
+    assert_eq!(
+        store.set_token_kem(pk, &TokenId([77; 16]), &kem(1), &proof),
+        Err(StoreError::NotFound)
+    );
+
+    // A rotation that carries no hybrid key record leaves the proof stale:
+    // it was for generation 1, the owner can no longer check it, and the
+    // holder may register again.
+    let vault = store.vault_by_pk(pk).unwrap().unwrap();
+    request.from_revision = vault.revision;
+    assert_eq!(
+        store.apply_rotation(pk, &request, owner(T0 + 9), &mut ok),
+        Ok(2)
+    );
+    assert_eq!(row().kem_record_sig, None);
+    let again = KemProof::new(2, Hash32([5; 32]));
+    store.set_token_kem(pk, &id, &kem(2), &again).unwrap();
+    assert_eq!(
+        (row().kem_pub, row().kem_proof),
+        (Some(kem(2)), Some(again))
+    );
+}
+
+#[test]
+fn a_rotation_stores_a_hybrid_key_record_and_the_resealed_children() {
+    let (_d, store) = open();
+    let (pk, mut request) = rotation_fixture(&store);
+    let id = TokenId([8; 16]);
+    store
+        .set_token_kem(pk, &id, &kem(1), &KemProof::new(1, Hash32([3; 32])))
+        .unwrap();
+    let blob = |version| ChildrenBlob::new(version, B64(vec![7; 40]), sig(70));
+    store
+        .put_children(
+            pk,
+            Precondition::IfNoneMatch,
+            &blob(1),
+            owner(T0),
+            &limits(),
+        )
+        .unwrap();
+
+    let vault = store.vault_by_pk(pk).unwrap().unwrap();
+    request.from_revision = vault.revision;
+    request.tokens = vec![ResealedBundle::new(id, bundle(88)).with_kem_record(Some(sig(63)))];
+    // The children record in the batch is the version after the stored one;
+    // any other fails the whole rotation.
+    let wrong = request.clone().with_children(Some(blob(5)));
+    assert_eq!(
+        store.apply_rotation(pk, &wrong, owner(T0 + 9), &mut ok),
+        Err(StoreError::VersionMismatch {
+            signed: 5,
+            assigned: 2
+        })
+    );
+    assert_eq!(store.vault_by_pk(pk).unwrap().unwrap().generation, 1);
+    assert_eq!(store.children(pk).unwrap().unwrap().version, 1);
+
+    let request = request.with_children(Some(blob(2)));
+    assert_eq!(
+        store.apply_rotation(pk, &request, owner(T0 + 9), &mut ok),
+        Ok(2)
+    );
+    assert_eq!(store.children(pk).unwrap().unwrap(), blob(2));
+    let row = store.token_by_id(&id).unwrap().unwrap();
+    assert_eq!(row.kem_record_sig, Some(sig(63)));
+    assert_eq!(row.kem_pub, Some(kem(1)));
+    // Signed for by the owner, the key is final.
+    assert_eq!(
+        store.set_token_kem(pk, &id, &kem(2), &KemProof::new(2, Hash32([5; 32]))),
+        Err(StoreError::Conflict)
+    );
+}
+
 #[test]
 fn a_database_from_before_token_records_migrates_and_keeps_its_tokens() {
     let dir = tempfile::tempdir().unwrap();
@@ -602,11 +705,16 @@ fn a_database_from_before_token_records_migrates_and_keeps_its_tokens() {
         )
         .unwrap();
     drop(store);
-    // Put the file back to what 0.6.1 wrote: schema version 1, no column.
+    // Put the file back to what 0.6.1 wrote: schema version 1, none of the
+    // columns added since.
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
         "ALTER TABLE tokens DROP COLUMN record_sig;
-         DELETE FROM schema_migrations WHERE version = 2;",
+         ALTER TABLE tokens DROP COLUMN kem_pub;
+         ALTER TABLE tokens DROP COLUMN kem_record_sig;
+         ALTER TABLE tokens DROP COLUMN kem_proof_generation;
+         ALTER TABLE tokens DROP COLUMN kem_proof;
+         DELETE FROM schema_migrations WHERE version >= 2;",
     )
     .unwrap();
     drop(c);
@@ -614,6 +722,10 @@ fn a_database_from_before_token_records_migrates_and_keeps_its_tokens() {
     let store = SqliteStore::open(StoreConfig::new(&path)).unwrap();
     let row = store.token_by_id(&TokenId([4; 16])).unwrap().unwrap();
     assert_eq!((row.box_pub, row.record_sig), (Key32([5; 32]), None));
+    assert_eq!(
+        (row.kem_pub, row.kem_record_sig, row.kem_proof),
+        (None, None, None)
+    );
     // And a token registered now keeps its record.
     let signed = NewToken {
         record_sig: Some(sig(7)),

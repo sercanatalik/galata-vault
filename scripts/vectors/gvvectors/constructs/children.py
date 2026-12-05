@@ -24,7 +24,7 @@ def build(f):
           {"plaintext": '{"v":1,"children":' + str(kids).replace("'", '"') + "}"}, outputs={"plaintext": canonical})
     for desc, text, expect in [
         ("version 0", '{"v":0,"children":[]}', "unknown_version"),
-        ("version 2", '{"v":2,"children":[]}', "unknown_version"),
+        ("version 3", '{"v":3,"children":[]}', "unknown_version"),
         ("a segment listed twice",
          '{"v":1,"children":[{"seg":"a","created_at":1,"mode":{"kind":"derived"}},'
          '{"seg":"a","created_at":2,"mode":{"kind":"derived"}}]}', "bad_encoding"),
@@ -73,3 +73,35 @@ def build(f):
                       '{"seg":"a","created_at":2,"mode":{"kind":"derived"}}]}')
     open_case("a segment listed twice, correctly sealed and signed", 4, dup,
               owner.sign(proto.children_input(owner.vault_id, 4, dup)), "bad_encoding")
+
+    # ---------------------------------------------------------- hybrid
+    # A hybrid vault's record is version 2, an age v1 file to the owner's
+    # hybrid key.
+    from .. import age
+
+    hn = [0]
+
+    def hseal(to, text: str) -> bytes:
+        hn[0] += 1
+        n = hn[0]
+        ct = age.encrypt_hybrid(to.kem_pub, text.encode(), file_key=seed(f"hybrid children file key {n}")[:16],
+                                eseed=seed(f"hybrid children m {n}") + seed(f"hybrid children x {n}"),
+                                nonce=seed(f"hybrid children nonce {n}")[:16])
+        assert age.decrypt(ct, to.kem_seed, age.HYBRID) == text.encode()
+        return ct
+
+    def hopen(desc, ct_, expect="success", outputs=None, hybrid=True):
+        f.add("open", "records.md#5.3", desc,
+              {"owner_node_key": owner.node.hex(), "version": 4, "ct": ct_.hex(),
+               "sig": owner.sign(proto.children_input(owner.vault_id, 4, ct_)).hex(), "hybrid": hybrid},
+              expect, outputs)
+
+    hcanonical = proto.children_plaintext(kids, v=2)
+    f.add("parse", "records.md#5.1", "a version 2 record parses: the hybrid vault's record",
+          {"plaintext": hcanonical}, outputs={"plaintext": hcanonical})
+    hct = hseal(owner, hcanonical)
+    hopen("hybrid: the owner opens its version 2 children record", hct, outputs={"plaintext": hcanonical})
+    hopen("hybrid: a version 1 record inside a hybrid seal", hseal(owner, canonical), "unknown_version")
+    hopen("hybrid: a sealed box to the owner's X25519 key", ct, "decrypt_failed")
+    hopen("a hybrid seal where a sealed box is expected", hct, "decrypt_failed", hybrid=False)
+    hopen("hybrid: sealed to another owner's hybrid key", hseal(other, hcanonical), "decrypt_failed")

@@ -9,13 +9,13 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::proto::api::{Limits, RotatedVersion, RotationRequest, Scope, SignedBundle};
+use crate::proto::api::{KemProof, Limits, RotatedVersion, RotationRequest, Scope, SignedBundle};
 use crate::proto::audit::{
     Actor, AuditAction, AuditEvent, AuditResult, AuditRow, ChainHead, GENESIS,
 };
 use crate::proto::children::ChildrenBlob;
 use crate::proto::descriptor::SignedDescriptor;
-use crate::proto::ids::{B64, Hash32, Key32, NameHmac, Sig64, TokenId, VaultId};
+use crate::proto::ids::{B64, Hash32, KemPub, Key32, NameHmac, Sig64, TokenId, VaultId};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
@@ -269,7 +269,14 @@ fn vault_row(r: &Row<'_>) -> rusqlite::Result<VaultRow> {
 }
 
 const TOKEN_COLS: &str = "token_id, vault_pk, auth_pub, box_pub, scope, created_at, expires_at, \
-                          bundle, bundle_sig, generation, allow_list, record_sig";
+                          bundle, bundle_sig, generation, allow_list, record_sig, kem_pub, \
+                          kem_record_sig, kem_proof_generation, kem_proof";
+
+fn opt_sig(r: &Row<'_>, at: usize) -> rusqlite::Result<Option<Sig64>> {
+    r.get::<_, Option<Vec<u8>>>(at)?
+        .map(|b| b.try_into().map(Sig64).map_err(|_| conversion(at)))
+        .transpose()
+}
 
 fn token_row(r: &Row<'_>) -> rusqlite::Result<TokenRow> {
     let scope: String = r.get(4)?;
@@ -288,10 +295,22 @@ fn token_row(r: &Row<'_>) -> rusqlite::Result<TokenRow> {
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(|_| conversion(10))?,
-        record_sig: r
-            .get::<_, Option<Vec<u8>>>(11)?
-            .map(|b| b.try_into().map(Sig64).map_err(|_| conversion(11)))
+        record_sig: opt_sig(r, 11)?,
+        kem_pub: r
+            .get::<_, Option<Vec<u8>>>(12)?
+            .map(|b| KemPub::from_slice(&b).ok_or_else(|| conversion(12)))
             .transpose()?,
+        kem_record_sig: opt_sig(r, 13)?,
+        kem_proof: match (
+            r.get::<_, Option<u32>>(14)?,
+            r.get::<_, Option<Vec<u8>>>(15)?,
+        ) {
+            (Some(generation), Some(mac)) => Some(KemProof::new(
+                generation,
+                Hash32(mac.try_into().map_err(|_| conversion(15))?),
+            )),
+            _ => None,
+        },
     })
 }
 
@@ -817,7 +836,8 @@ fn rotate(
             // A record given in the rotation is kept; one already stored is
             // never cleared by a rotation that does not carry it.
             "UPDATE tokens SET bundle = ?1, bundle_sig = ?2, generation = ?3,
-                               record_sig = COALESCE(?6, record_sig)
+                               record_sig = COALESCE(?6, record_sig),
+                               kem_record_sig = COALESCE(?7, kem_record_sig)
              WHERE vault_pk = ?4 AND token_id = ?5",
             params![
                 &t.bundle.sealed.0,
@@ -826,8 +846,37 @@ fn rotate(
                 pk,
                 &t.token_id.0[..],
                 t.record_sig.as_ref().map(|s| &s.0[..]),
+                t.kem_record_sig.as_ref().map(|s| &s.0[..]),
             ],
         )?;
+    }
+    // The children record resealed in the same step: the version after the
+    // stored one, as a write of its own would be.
+    if let Some(blob) = &r.children {
+        let current: Option<u64> = tx
+            .query_row(
+                "SELECT version FROM children WHERE vault_pk = ?1",
+                [pk],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|v| v as u64);
+        let next = current.map_or(1, |v| v + 1);
+        if blob.version == next {
+            tx.execute(
+                "INSERT INTO children (vault_pk, version, ct, sig) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (vault_pk)
+                 DO UPDATE SET version = excluded.version, ct = excluded.ct, sig = excluded.sig",
+                params![pk, next as i64, &blob.ct.0, &blob.sig.0[..]],
+            )?;
+        } else if strict {
+            return Err(StoreError::VersionMismatch {
+                signed: blob.version,
+                assigned: next,
+            });
+        }
+        // A replay over a database that already holds a later children
+        // record leaves that record alone.
     }
     tx.execute(
         "UPDATE vaults SET generation = ?1, owner_bundle = ?2, owner_bundle_sig = ?3,
@@ -1012,8 +1061,8 @@ impl Store for SqliteStore {
             tx.execute(
                 "INSERT INTO tokens (token_id, vault_pk, auth_pub, box_pub, scope, created_at,
                                      expires_at, bundle, bundle_sig, generation, allow_list,
-                                     record_sig)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                                     record_sig, kem_pub, kem_record_sig)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     &t.token_id.0[..],
                     pk,
@@ -1027,6 +1076,8 @@ impl Store for SqliteStore {
                     t.generation,
                     allow,
                     t.record_sig.as_ref().map(|s| &s.0[..]),
+                    t.kem_pub.as_ref().map(|k| &k.as_bytes()[..]),
+                    t.kem_record_sig.as_ref().map(|s| &s.0[..]),
                 ],
             )?;
             bump_revision(tx, pk)?;
@@ -1048,6 +1099,51 @@ impl Store for SqliteStore {
                 token_row,
             )?;
             Ok(Done::Ok(row))
+        })
+    }
+
+    fn set_token_kem(
+        &self,
+        pk: VaultPk,
+        id: &TokenId,
+        kem_pub: &KemPub,
+        proof: &KemProof,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| {
+            let vault = load_vault(tx, pk)?.ok_or(StoreError::NotFound)?;
+            let row = tx
+                .query_row(
+                    &format!(
+                        "SELECT {TOKEN_COLS} FROM tokens WHERE token_id = ?1 AND vault_pk = ?2"
+                    ),
+                    params![&id.0[..], pk],
+                    token_row,
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            // Once only. A key the owner signed for is final; so is one
+            // proved for this generation. A proof from an earlier generation
+            // can no longer be checked by the owner, so it may be replaced.
+            let settled = row.kem_record_sig.is_some()
+                || (row.kem_pub.is_some()
+                    && row
+                        .kem_proof
+                        .is_some_and(|p| p.generation == vault.generation));
+            if settled {
+                return Ok(Done::Refused(StoreError::Conflict));
+            }
+            tx.execute(
+                "UPDATE tokens SET kem_pub = ?1, kem_proof_generation = ?2, kem_proof = ?3
+                 WHERE token_id = ?4 AND vault_pk = ?5",
+                params![
+                    &kem_pub.as_bytes()[..],
+                    proof.generation,
+                    &proof.mac.0[..],
+                    &id.0[..],
+                    pk
+                ],
+            )?;
+            Ok(Done::Ok(()))
         })
     }
 

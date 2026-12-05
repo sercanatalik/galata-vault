@@ -310,7 +310,7 @@ to the host encrypted to a key only that host holds.
 ```text
   host: gv enroll                     gv-web (enrolment port)         you (Apps page)
   ---------------                     -----------------------         ---------------
-  make an X25519 key pair
+  make a hybrid key pair
   POST /request {name, public}  ---->  held in memory, 10 minutes
                                 <----  {id, collect_secret}
   show code = f(public)                listed: name, address, code
@@ -339,8 +339,14 @@ live in memory only: a restart forgets them, and the waiting host is told to
 ask again. A request belongs to no login until one approves it: every
 unsealed session sees it on its Apps page.
 
-**The code** is 40 bits of a hash of the public key, shown as two groups of
-four (`KWKW-QH1M`). The host and the page each derive it, so it is never
+**The host's key** is a hybrid post-quantum one, ML-KEM-768 with X25519
+(age's `mlkem768x25519`), made for this request and kept in memory only.
+Its public half is 1216 bytes, sent as unpadded base64url, 1622 characters.
+A public key of another length, or one age refuses, is refused.
+
+**The code** is the first 40 bits of
+`SHA-256("gv-enroll v2 code\n" ‖ the 1216 key bytes)`, shown as two
+Crockford base32 groups of four (`KWKW-QH1M`). The host and the page each derive it, so it is never
 sent. Compare them before approving: a request showing your host's code was
 made with your host's key, and only that key opens what you approve. Two
 waiting requests with one code are both marked and neither can be approved.
@@ -380,14 +386,18 @@ is sealed when the host reports, the old token cannot be revoked: the page
 says so, by its id, and the new token works regardless
 (`re_enrolment_replaces_a_token`).
 
-**The wire** is versioned: every body carries `"v": "gv-enroll v1"`, and a
+**The wire** is versioned: every body carries `"v": "gv-enroll v2"`, and a
 body of another version, or with a field this version does not know, is
-refused. It is not part of the vault protocol in [docs/spec](spec/), and
+refused. Version 1 was the same exchange with an X25519 key; the two do not
+interoperate, in either direction. A `gv enroll` and a `gv-web` of different
+versions refuse each other, and the refusal says that version 2 began with
+0.7.0 and that the older side is the one to update. A version 1 host key
+sent under the version 2 marker is refused the same way, by its length. It is not part of the vault protocol in [docs/spec](spec/), and
 `gv-server` takes no part in it (`scripts/check-linkage.sh`).
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /request` | `v`, `name`, `public` (an age X25519 recipient), `replaces` (a token id, optional) | `v`, `id`, `collect_secret`, `expires_in` (seconds) |
+| `POST /request` | `v`, `name`, `public` (the host's hybrid key: 1216 bytes, base64url), `replaces` (a token id, optional) | `v`, `id`, `collect_secret`, `expires_in` (seconds) |
 | `POST /collect` | `v`, `id`, `collect_secret` | `v`, `outcome` (`waiting`, `ready`, `refused`, `lapsed`, `gone`), and with `ready` only, `sealed`: base64 of an age encryption of `{v, token, server, expires_at}` |
 | `POST /done` | `v`, `id`, `collect_secret` | `v`, `ok` |
 
@@ -484,6 +494,12 @@ host's `refusals.log`, shown under their own filter.
 - **The tailnet is a perimeter, not an identity the protocol knows.** A
   mis-scoped ACL widens who reaches the unlock page; Funnel would put it on
   the internet. Both still meet the allow-list and the passphrase.
+- **The tailnet's own encryption is not post-quantum by this project's
+  doing.** A hybrid vault protects what is stored and what is granted
+  through enrolment. A page that reveals a value, and a passphrase typed
+  into one, travel under whatever the tailnet and the browser negotiate; a
+  recording of that is outside what the vault's encryption covers
+  ([threat-model.md](threat-model.md)).
 - **Approving the wrong request.** Anyone who can reach the enrolment port
   can ask, under any name. What stops the wrong host from being granted a
   token is you comparing the code with the one your host shows. An approval

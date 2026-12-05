@@ -8,7 +8,7 @@ use crate::proto::api::{Scope, SignedBundle, report_signing_input};
 use crate::proto::children::{ChildrenBlob, ChildrenError, ChildrenRecord, children_signing_input};
 use crate::proto::descriptor::{Descriptor, SignedDescriptor};
 use crate::proto::frame::label;
-use crate::proto::ids::{B64, Hash32, Key32, NameHmac, Sig64, TokenId, VaultId};
+use crate::proto::ids::{B64, EncKey, Hash32, KemPub, Key32, NameHmac, Sig64, TokenId, VaultId};
 use crate::proto::integrity::verify_ed25519;
 use crate::proto::path::EnvPath;
 use crate::proto::record::{RecordContext, RecordKind};
@@ -74,6 +74,9 @@ pub fn key_failure(e: &KeyError) -> &'static str {
         KeyError::NameMismatch => "name_mismatch",
         KeyError::Children(c) => children_failure(c),
         KeyError::UnsupportedScope(_) => "unknown_kind",
+        KeyError::BadHybridKey => "bad_key",
+        KeyError::Proof => "bad_proof",
+        KeyError::Mode => "kind_mismatch",
         // Encryption, not a check on input: no vector expects it.
         KeyError::Encrypt(_) => "encrypt_failed",
     }
@@ -93,6 +96,29 @@ fn kind(i: Inputs<'_>) -> Step<RecordKind> {
         "config" => Ok(RecordKind::Config),
         other => Err(Outcome::runner_error(format!("no record kind {other:?}"))),
     }
+}
+
+/// Whether a case is for a hybrid generation: `"hybrid": true` in its
+/// inputs. Absent means classical.
+fn hybrid(i: Inputs<'_>) -> bool {
+    i.0.get("hybrid").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A generation's encryption key from hex: 32 bytes is X25519, 1216 hybrid.
+fn enc_key(i: Inputs<'_>, key: &str) -> Step<EncKey> {
+    let bytes = i.hex(key)?;
+    if let Ok(k) = <[u8; 32]>::try_from(bytes.as_slice()) {
+        return Ok(EncKey::X25519(Key32(k)));
+    }
+    KemPub::from_slice(&bytes)
+        .map(EncKey::Hybrid)
+        .ok_or_else(|| Outcome::runner_error(format!("{key} is neither 32 nor 1216 bytes")))
+}
+
+/// A token's hybrid key from hex.
+fn kem_pub(i: Inputs<'_>) -> Step<KemPub> {
+    KemPub::from_slice(&i.hex("kem_pub")?)
+        .ok_or_else(|| Outcome::runner_error("kem_pub is not 1216 bytes"))
 }
 
 fn node(i: Inputs<'_>, key: &str) -> Step<NodeKey> {
@@ -136,6 +162,38 @@ fn keys(op: &str, i: Inputs<'_>) -> Step<Outcome> {
                 "box_pub": hex(t.box_pub().0),
             }))
         }
+        // A hybrid seed's public key, as age expands it; and the two seeds
+        // the key schedule derives for an owner and for a token.
+        "kem_pub" => {
+            let seed = Zeroizing::new(i.arr::<32>("seed")?);
+            match crate::keys::KemSecret::from_bytes(seed).public() {
+                Ok(public) => Outcome::success(json!({ "public": hex(public.as_bytes()) })),
+                Err(e) => Outcome::failure(key_failure(&e)),
+            }
+        }
+        "owner_kem" => {
+            let key = node(i, "owner_node_key")?;
+            let public = key
+                .owner()
+                .kem_pub()
+                .map_err(|e| Outcome::runner_error(e.to_string()))?;
+            Outcome::success(json!({
+                "kem_seed": hex(*derive32(key.as_bytes(), &info(label::OWNER_KEM, &[]))),
+                "kem_pub": hex(public.as_bytes()),
+            }))
+        }
+        "token_kem" => {
+            let id = TokenId(i.arr("token_id")?);
+            let secret = i.arr::<32>("secret")?;
+            let t = TokenKeys::from_parts(id, VaultId(i.arr("vault_id")?), Zeroizing::new(secret));
+            let public = t
+                .kem_pub()
+                .map_err(|e| Outcome::runner_error(e.to_string()))?;
+            Outcome::success(json!({
+                "kem_seed": hex(*derive32(&secret, &info(label::TOKEN_KEM, &id.0))),
+                "kem_pub": hex(public.as_bytes()),
+            }))
+        }
         "name_keys" => {
             let nk = i.hex("name_key")?;
             Outcome::success(json!({
@@ -175,8 +233,8 @@ fn names(op: &str, i: Inputs<'_>) -> Step<Outcome> {
 fn descriptor_fields(d: &Descriptor) -> Value {
     json!({
         "generation": d.generation,
-        "vault_pub": hex(d.vault_pub.0),
-        "config_pub": hex(d.config_pub.0),
+        "vault_pub": hex(d.vault_pub.as_bytes()),
+        "config_pub": hex(d.config_pub.as_bytes()),
         "secret_writer_pub": hex(d.secret_writer_pub.0),
         "config_writer_pub": hex(d.config_writer_pub.0),
         "prev_hash": d.prev_hash.to_hex(),
@@ -191,8 +249,8 @@ fn descriptors(op: &str, i: Inputs<'_>) -> Step<Outcome> {
             let d = Descriptor {
                 vault_id: owner.vault_id(),
                 generation: i.u32("generation")?,
-                vault_pub: Key32(i.arr("vault_pub")?),
-                config_pub: Key32(i.arr("config_pub")?),
+                vault_pub: enc_key(i, "vault_pub")?,
+                config_pub: enc_key(i, "config_pub")?,
                 secret_writer_pub: Key32(i.arr("secret_writer_pub")?),
                 config_writer_pub: Key32(i.arr("config_writer_pub")?),
                 prev_hash: Hash32(i.arr("prev_hash")?),
@@ -272,6 +330,7 @@ fn bundles(op: &str, i: Inputs<'_>) -> Step<Outcome> {
                 &Key32(i.arr("owner_sign_pub")?),
                 scope,
                 i.u32("generation")?,
+                hybrid(i),
             ) {
                 Ok(b) => b,
                 Err(e) => return Ok(Outcome::failure(key_failure(&e))),
@@ -281,8 +340,8 @@ fn bundles(op: &str, i: Inputs<'_>) -> Step<Outcome> {
                 let descriptor = Descriptor {
                     vault_id: token.vault_id(),
                     generation: d.u32("generation")?,
-                    vault_pub: Key32(d.arr("vault_pub")?),
-                    config_pub: Key32(d.arr("config_pub")?),
+                    vault_pub: enc_key(d, "vault_pub")?,
+                    config_pub: enc_key(d, "config_pub")?,
                     secret_writer_pub: Key32(d.arr("secret_writer_pub")?),
                     config_writer_pub: Key32(d.arr("config_writer_pub")?),
                     prev_hash: Hash32([0; 32]),
@@ -294,16 +353,71 @@ fn bundles(op: &str, i: Inputs<'_>) -> Step<Outcome> {
             }
             Outcome::success(bundle_outputs(&bundle))
         }
+        // The holder's proof for its hybrid key, made with the bundle it
+        // opens; and the owner's check of one against its own bundle.
+        "kem_proof" => {
+            let token = TokenKeys::from_parts(
+                TokenId(i.arr("token_id")?),
+                VaultId(i.arr("vault_id")?),
+                Zeroizing::new(i.arr("token_secret")?),
+            );
+            let scope = Scope::parse(i.str("scope")?)
+                .ok_or_else(|| Outcome::runner_error("an unknown scope in the inputs"))?;
+            let bundle = match token.open_bundle(
+                &signed_bundle(i)?,
+                &Key32(i.arr("owner_sign_pub")?),
+                scope,
+                i.u32("generation")?,
+                hybrid(i),
+            ) {
+                Ok(b) => b,
+                Err(e) => return Ok(Outcome::failure(key_failure(&e))),
+            };
+            let kem_pub = kem_pub(i)?;
+            match crate::keys::kem_proof(&bundle, &token.vault_id(), &token.id(), &kem_pub) {
+                Ok(p) => Outcome::success(json!({
+                    "message": hex(crate::proto::api::token_kem_proof_message(
+                        &token.vault_id(), &token.id(), p.generation, &kem_pub)),
+                    "generation": p.generation,
+                    "mac": p.mac.to_hex(),
+                })),
+                Err(e) => Outcome::failure(key_failure(&e)),
+            }
+        }
+        "verify_kem_proof" => {
+            let owner = node(i, "owner_node_key")?.owner();
+            let full =
+                match owner.open_own_bundle(&signed_bundle(i)?, i.u32("generation")?, hybrid(i)) {
+                    Ok(full) => full,
+                    Err(e) => return Ok(Outcome::failure(key_failure(&e))),
+                };
+            let scope = Scope::parse(i.str("scope")?)
+                .ok_or_else(|| Outcome::runner_error("an unknown scope in the inputs"))?;
+            let proof =
+                crate::proto::api::KemProof::new(i.u32("proof_generation")?, Hash32(i.arr("mac")?));
+            match crate::keys::verify_kem_proof(
+                &full,
+                scope,
+                &owner.vault_id(),
+                &TokenId(i.arr("token_id")?),
+                &kem_pub(i)?,
+                &proof,
+            ) {
+                Ok(()) => Outcome::success(json!({})),
+                Err(KeyError::Binding("generation")) => Outcome::failure("generation_mismatch"),
+                Err(e) => Outcome::failure(key_failure(&e)),
+            }
+        }
         "open_owner" => {
             let owner = node(i, "owner_node_key")?.owner();
-            match owner.open_own_bundle(&signed_bundle(i)?, i.u32("generation")?) {
+            match owner.open_own_bundle(&signed_bundle(i)?, i.u32("generation")?, hybrid(i)) {
                 Ok(full) => Outcome::success(bundle_outputs(&Bundle::Full(full))),
                 Err(e) => Outcome::failure(key_failure(&e)),
             }
         }
         "open_child" => {
             let owner = node(i, "owner_node_key")?.owner();
-            match owner.open_child_key(&i.hex("sealed")?) {
+            match owner.open_child_key(&i.hex("sealed")?, hybrid(i)) {
                 Ok(child) => Outcome::success(json!({ "node_key": hex(child.as_bytes()) })),
                 Err(e) => Outcome::failure(key_failure(&e)),
             }
@@ -453,6 +567,20 @@ fn signatures(op: &str, i: Inputs<'_>) -> Step<Outcome> {
                 owner.sign_token_record(&token, scope, &box_pub),
             )
         }
+        "token_kem_record" => {
+            let owner = node(i, "owner_node_key")?.owner();
+            let (token, scope) = (TokenId(i.arr("token_id")?), i.u8("scope_code")?);
+            let kem_pub = kem_pub(i)?;
+            signed(
+                crate::proto::api::token_kem_record_signing_input(
+                    &owner.vault_id(),
+                    &token,
+                    scope,
+                    &kem_pub,
+                ),
+                owner.sign_token_kem_record(&token, scope, &kem_pub),
+            )
+        }
         "children" => {
             let owner = node(i, "owner_node_key")?.owner();
             let input = children_signing_input(&owner.vault_id(), i.u64("version")?, &i.hex("ct")?);
@@ -509,7 +637,7 @@ fn children(op: &str, i: Inputs<'_>) -> Step<Outcome> {
             let owner = node(i, "owner_node_key")?.owner();
             let blob =
                 ChildrenBlob::new(i.u64("version")?, B64(i.hex("ct")?), Sig64(i.arr("sig")?));
-            match owner.open_children(&blob) {
+            match owner.open_children(&blob, hybrid(i)) {
                 Ok(record) => canonical(&record),
                 Err(e) => Ok(Outcome::failure(key_failure(&e))),
             }

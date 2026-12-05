@@ -302,6 +302,11 @@ impl Vault {
         }
     }
 
+    /// Whether the vault's current generation is hybrid post-quantum.
+    pub fn is_hybrid(&self) -> bool {
+        self.inner.is_hybrid()
+    }
+
     /// Fetch the vault's current generation again (after a rotation):
     /// the token's bundle and the descriptor, verified from the pinned vault
     /// id. A handle that met [`Error::StaleGeneration`] works again after
@@ -332,6 +337,7 @@ impl Vault {
             )));
         }
         let status = self.inner.refresh_status()?;
+        let generation = status.generation;
         // Absent is not empty: an admin credential should have been sent the
         // list, so a missing one is the server withholding it, not a vault
         // without tokens.
@@ -350,6 +356,7 @@ impl Vault {
         Ok(summaries
             .into_iter()
             .map(|t| crate::owner::TokenInfo {
+                hybrid_ready: t.hybrid_ready(generation),
                 id: t.token_id,
                 scope: t.scope,
                 created_at: t.created_at,

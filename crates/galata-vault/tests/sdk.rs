@@ -78,10 +78,20 @@ fn start() -> Server {
 }
 
 fn start_with(policy: Policy) -> Server {
+    start_limited(policy, None)
+}
+
+/// A server with these quotas (the defaults when `None`); its body limit
+/// is the one it derives from them.
+fn start_limited(policy: Policy, limits: Option<galata_vault::proto::api::Limits>) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("vault.db");
     let store = Arc::new(SqliteStore::open(StoreConfig::new(&db)).unwrap());
-    let config = ServerConfig::for_database(&db);
+    let mut config = ServerConfig::for_database(&db);
+    if let Some(limits) = limits {
+        config.limits = limits;
+    }
+    config.validate().unwrap();
     let journal = Arc::new(FileJournal::open(dir.path().join("journal")).unwrap());
     let core = ServerCore::open(store, journal, policy, Arc::new(SystemClock)).unwrap();
     let state = AppState::from_core(core, config);
@@ -813,7 +823,241 @@ fn a_server_without_capabilities_is_asked_for_a_challenge() {
         challenges: AtomicUsize::new(0),
     });
     let api = Api::shared(older.clone());
-    assert!(Core::create(&api, &NodeKey::generate(), "acme").unwrap());
+    // A server that old accepts no hybrid vault, and no other kind is
+    // created by default: the refusal says to update the server, and costs
+    // no challenge.
+    let err = Core::create(&api, &NodeKey::generate(), "acme").unwrap_err();
+    assert!(err.to_string().contains("hybrid"), "{err}");
+    assert_eq!(older.challenges.load(Ordering::SeqCst), 0);
+    // A classical vault made with its keys given still goes through the
+    // challenge.
+    assert!(Core::create_classical(&api, &NodeKey::generate(), "acme").unwrap());
     assert_eq!(older.challenges.load(Ordering::SeqCst), 1);
     assert_eq!(pow.issued.load(Ordering::SeqCst), 1);
+}
+
+/// A classical vault, as a client before hybrid vaults created it.
+fn classical_env() -> Env {
+    let server = start();
+    let client = ClientBuilder::new(&server.url).build().unwrap();
+    let key = NodeKey::generate();
+    assert!(Core::create_classical(&client, &key, "acme/dev").unwrap());
+    let owner = Core::open_owner(&client, &key, "acme/dev").unwrap();
+    assert!(!owner.is_hybrid());
+    Env { server, owner }
+}
+
+impl Env {
+    /// Make every token look as one minted before hybrid vaults: no hybrid
+    /// key on record, signed or proved.
+    fn forget_hybrid_keys(&self) {
+        let c = rusqlite::Connection::open(self.server._dir.path().join("vault.db")).unwrap();
+        c.execute(
+            "UPDATE tokens SET kem_pub = NULL, kem_record_sig = NULL,
+                               kem_proof_generation = NULL, kem_proof = NULL",
+            [],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_classical_vault_becomes_hybrid_and_the_tokens_that_proved_a_key_follow() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let env = classical_env();
+    env.put("DATABASE_URL", b"postgres://one");
+    let pre = env.owner.config_current("app").unwrap();
+    env.owner
+        .put_config("app", ConfigFormat::Toml, b"port = 1\n", pre)
+        .unwrap();
+    let (opened, _) = env.owner.mint(Scope::Read, 0, None).unwrap();
+    let (unopened, _) = env.owner.mint(Scope::Read, 0, None).unwrap();
+    env.forget_hybrid_keys();
+
+    // One holder opens the vault with this client: it registers a hybrid
+    // key and proves it with the bundle it holds. The other never does.
+    let reader = Vault::new(opened.token_string().as_str(), &env.server.url).unwrap();
+    assert_eq!(
+        reader.secret("DATABASE_URL").unwrap().expose(),
+        b"postgres://one"
+    );
+
+    // The rotation that would make the vault hybrid names the token that
+    // cannot follow, and changes nothing.
+    let err = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains(&unopened.id().to_string()), "{text}");
+    assert!(!text.contains(&opened.id().to_string()), "{text}");
+    env.owner.refresh().unwrap();
+    assert!(!env.owner.is_hybrid());
+
+    // Told to leave it behind, the rotation revokes it and upgrades.
+    let done = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Revoke)
+        .unwrap();
+    assert!(done.upgraded && done.hybrid);
+    assert_eq!(done.left_behind, vec![unopened.id()]);
+    env.owner.refresh().unwrap();
+    assert!(env.owner.is_hybrid());
+    let (_, value) = env.owner.get("DATABASE_URL", None).unwrap();
+    assert_eq!(value.value.as_slice(), b"postgres://one");
+
+    // The token that proved its key reads the hybrid generation; the one
+    // left behind is gone.
+    let reader = Vault::new(opened.token_string().as_str(), &env.server.url).unwrap();
+    assert_eq!(
+        reader.secret("DATABASE_URL").unwrap().expose(),
+        b"postgres://one"
+    );
+    let gone = Vault::new(unopened.token_string().as_str(), &env.server.url).unwrap_err();
+    assert_eq!(gone.code(), "unauthorized");
+
+    // Hybrid stays hybrid: the next rotation is no upgrade, and a token
+    // minted now follows it.
+    let fresh = env.open(Scope::Read);
+    let again = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(!again.upgraded && again.hybrid);
+    fresh.refresh().unwrap();
+    assert_eq!(
+        fresh.secret("DATABASE_URL").unwrap().expose(),
+        b"postgres://one"
+    );
+}
+
+/// A classical vault full of small versions, with every token its quota
+/// allows, becomes hybrid in one rotation. Sealing each version to the
+/// hybrid key adds about 1.5 kB to it, so the batch is several times the
+/// vault's stored bytes: the server's derived body limit allows for that.
+#[test]
+fn a_full_classical_vault_becomes_hybrid_within_the_derived_body_limit() {
+    use galata_vault::owner::{NotReady, Unsigned};
+    use galata_vault::proto::api::Limits;
+
+    let limits = Limits::new(20, 16 * 1024, 3, 24 * 1024, 2, 1, 16 * 1024, 2);
+    let server = start_limited(Policy::default(), Some(limits));
+    let client = ClientBuilder::new(&server.url).build().unwrap();
+    let key = NodeKey::generate();
+    assert!(Core::create_classical(&client, &key, "acme/full").unwrap());
+    let owner = Core::open_owner(&client, &key, "acme/full").unwrap();
+    for n in 0..20 {
+        let name = format!("K{n}");
+        for v in 0..3u8 {
+            let pre = owner.current(&name).unwrap();
+            owner.put(&name, &[v], pre).unwrap();
+        }
+    }
+    for body in [&b"a = 1\n"[..], b"a = 2\n"] {
+        let pre = owner.config_current("app").unwrap();
+        owner
+            .put_config("app", ConfigFormat::Toml, body, pre)
+            .unwrap();
+    }
+    let tokens = [
+        owner.mint(Scope::Read, 0, None).unwrap().0,
+        owner.mint(Scope::Admin, 0, None).unwrap().0,
+    ];
+    let stored = client
+        .status(galata_vault::client::Auth::Owner(&key.owner()))
+        .unwrap()
+        .value
+        .bytes_used;
+    assert!(stored < limits.max_vault_bytes, "{stored}");
+
+    let done = owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(done.upgraded && done.hybrid);
+    owner.refresh().unwrap();
+    let after = client
+        .status(galata_vault::client::Auth::Owner(&key.owner()))
+        .unwrap()
+        .value
+        .bytes_used;
+    assert!(
+        after > 3 * stored && after > limits.max_vault_bytes,
+        "the hybrid batch outgrew the byte quota the old limit was derived from: {stored} -> {after}"
+    );
+    for n in 0..20 {
+        let (version, value) = owner.get(&format!("K{n}"), None).unwrap();
+        assert_eq!((version, value.value.as_slice()), (3, &[2u8][..]));
+    }
+    for t in tokens {
+        Vault::new(t.token_string().as_str(), &server.url).unwrap();
+    }
+}
+
+#[test]
+fn a_token_minted_in_a_classical_vault_follows_it_without_registering() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let env = classical_env();
+    env.put("K", b"v");
+    // Minted by this client: the owner signed for its hybrid key at once.
+    let (token, _) = env.owner.mint(Scope::Read, 0, None).unwrap();
+    let done = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(done.upgraded && done.left_behind.is_empty());
+    let reader = Vault::new(token.token_string().as_str(), &env.server.url).unwrap();
+    assert_eq!(reader.secret("K").unwrap().expose(), b"v");
+}
+
+/// A server of the release before hybrid vaults: it keeps token records and
+/// advertises format versions 1 throughout.
+struct ClassicalServer(HttpTransport);
+
+impl Transport for ClassicalServer {
+    fn send(&self, request: WireRequest<'_>) -> Result<WireResponse, TransportError> {
+        let capabilities = request.path_and_query == "/v1/capabilities";
+        let mut response = self.0.send(request)?;
+        if capabilities {
+            let mut body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            for format in ["descriptor", "bundle", "children"] {
+                body["formats"][format] = 1.into();
+            }
+            response.body = serde_json::to_vec(&body).unwrap();
+        }
+        Ok(response)
+    }
+}
+
+#[test]
+fn a_classical_vault_on_an_older_server_keeps_rotating_classically() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let server = start();
+    let api = Api::shared(Arc::new(ClassicalServer(
+        ClientBuilder::new(&server.url).build_transport().unwrap(),
+    )));
+    let key = NodeKey::generate();
+    // No vault is created there, and an existing one is still found.
+    let err = Core::create(&api, &key, "acme").unwrap_err();
+    assert!(err.to_string().contains("update the server"), "{err}");
+    assert!(Core::create_classical(&api, &key, "acme").unwrap());
+    assert!(!Core::create(&api, &key, "acme").unwrap());
+
+    let owner = Core::open_owner(&api, &key, "acme").unwrap();
+    let pre = owner.current("K").unwrap();
+    owner.put("K", b"v", pre).unwrap();
+    let (token, _) = owner.mint(Scope::Read, 0, None).unwrap();
+    let done = owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(!done.upgraded && !done.hybrid && done.left_behind.is_empty());
+    owner.refresh().unwrap();
+    assert!(!owner.is_hybrid());
+    let (_, value) = owner.get("K", None).unwrap();
+    assert_eq!(value.value.as_slice(), b"v");
+    // The token was minted with no hybrid key and registers none there.
+    let reader = Core::open_token(&api, token, "acme").unwrap();
+    assert!(!reader.is_hybrid());
 }

@@ -18,6 +18,7 @@ ALLOWED = {
     "RotatedVersion": "request (inside a rotation)",
     "ResealedBundle": "request (inside a rotation)",
     "RegisterTokenRequest": "request",
+    "RegisterTokenKemRequest": "request",
     "ReportTokenRequest": "request",
     "PutSecretRequest": "request",
     "DeleteRecordRequest": "request",

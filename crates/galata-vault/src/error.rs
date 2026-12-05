@@ -743,6 +743,9 @@ fn seal_class(e: &SealError) -> Class {
         SealError::ForgedTokenRecord(_) => {
             Class::Integrity(IntegrityFailure::BadSignature("token record"))
         }
+        SealError::ForgedTokenKey(_) => {
+            Class::Integrity(IntegrityFailure::BadSignature("token hybrid key proof"))
+        }
         SealError::StaleGeneration { .. } => Class::Stale,
         SealError::UnsupportedByClient(_) => Class::Unsupported,
         _ => Class::Other,

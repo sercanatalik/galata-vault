@@ -15,9 +15,11 @@ this document and the specification disagree, the specification wins.
 
 - A client is not compromised while it is unlocked: the machine running `gv`,
   the SDK or the Python package, and the process itself, are the user's.
-- The primitives hold: Ed25519, X25519, HKDF-SHA256, HMAC-SHA256, SHA-256,
-  BLAKE3, ChaCha20-Poly1305, XChaCha20-Poly1305, XSalsa20-Poly1305 (sealed
-  boxes) and age v1.
+- The primitives hold: Ed25519, X25519, ML-KEM-768, HKDF-SHA256,
+  HMAC-SHA256, SHA-256, BLAKE3, ChaCha20-Poly1305, XChaCha20-Poly1305,
+  XSalsa20-Poly1305 (sealed boxes) and age v1. One actor below is given a
+  quantum computer, which breaks X25519 and Ed25519; its section says what
+  holds then and what does not.
 - Honest users keep their node keys and token strings to themselves.
 - Clients keep the state the protocol asks them to keep (descriptor and
   version pins, audit heads) where the protection says it depends on it.
@@ -72,7 +74,7 @@ directory.
 | can | see ciphertext, sealed bundles, public keys, descriptors, name indexes, audit rows, spent nonces and the residual metadata | nothing |
 | cannot | decrypt a value, a name or a bundle | cryptography: no private key is stored |
 | cannot | authenticate as a token or an owner | cryptography: the server stores only `auth_pub` and `owner_sign_pub`; no token secret or secret hash |
-| cannot | derive a token's box key | cryptography: it derives only from the token secret (`keys.md#6`) |
+| cannot | derive a token's box key or hybrid key | cryptography: both derive only from the token secret (`keys.md#6`) |
 | cannot | undo an acknowledged revocation, rotation or deletion by restoring an older copy on the same server | server policy: the journal is replayed before anything is served |
 
 ### An `append` token holder
@@ -180,6 +182,35 @@ behind each control, are in [hosted-ui.md](hosted-ui.md).
 | anyone, through the UI | cannot | export a key or a kit of a project or environment that exists, or rekey | `gv-web` has no such route: the one kit it serves is a new project's, once, before the project is created |
 | root on the host, while a login creates a project | can | read the new project's key, and so own it from its first day | nothing: the host generated it. A project made with `gv init` elsewhere, with a delegation kit uploaded, bounds this to a subtree |
 
+### An attacker who records ciphertext now and has a quantum computer later
+
+Someone who copies what the server stores, or what crosses the network,
+today, and keeps it until a quantum computer can break X25519 and Ed25519.
+A **hybrid vault** is one whose current generation's descriptor is version 2
+(`records.md#1`): every vault created by this release, and every vault
+rotated by it on a server that accepts hybrid generations. Its encryption is
+ML-KEM-768 combined with X25519 (age's `mlkem768x25519`), which stays
+private unless both are broken. `gv status` says which kind a vault is.
+
+| Against | | What | Enforced by |
+|---|---|---|---|
+| a hybrid vault | cannot | decrypt a secret value or a config document written since the vault became hybrid | cryptography: each is an age file to the generation's hybrid key, and a reader refuses a file that also carries an X25519 stanza (`records.md#3.3`) |
+| a hybrid vault | cannot | open a key bundle, the owner's or a token's, and so obtain the generation's keys | cryptography: every bundle of a hybrid generation is sealed to a hybrid key the owner signed for (`records.md#2.3`, `protocol.md#8.1`) |
+| a hybrid vault | cannot | open the children record, or a rekeyed child's sealed key | cryptography: both are sealed to the owner's hybrid key, moved in the same rotation that made the vault hybrid (`records.md#5.2`) |
+| a hybrid vault, with a server it controls | cannot | have the owner seal a hybrid generation to a key of its choosing | cryptography: the owner verifies its own record of each token's hybrid key, or the holder's proof keyed by the bundle of the scope the owner signed for (`keys.md#6.1`) |
+| a hybrid vault, with a server it controls | cannot | take a client that has seen the vault hybrid back to a classical generation | client pin: a successor descriptor of a lower version is refused though it is correctly signed and linked (`protocol.md#12`); the server refuses such a rotation too (server policy) |
+| an enrolment | cannot | read a token granted through `gv enroll` | cryptography: the grant is encrypted to the requesting host's hybrid key (`hosted-ui.md`) |
+| any vault | can | decrypt ciphertext written under X25519 alone that it copied: everything in a classical vault, and everything a hybrid vault held before the rotation that upgraded it, values, bundles and child keys alike | nothing: that ciphertext was made before the upgrade. A copy taken from the server, a backup or a journal before then is not changed by rotating. Change any secret that must outlive X25519 |
+| any vault | can | forge any signature: a descriptor, a record, a bundle, a token record, a token's hybrid key record, a children record, a request | nothing: every signature is Ed25519, in hybrid vaults too. With the owner's signing key forged it can write records clients accept, authenticate as the owner, and present a new hybrid generation of its own making. The pin stops only the one forgery that goes back to a classical generation |
+| any vault | can | read names' ciphertext no better than before, but learn every public key and index the server holds | nothing new: name encryption and indexes are symmetric (`keys.md#8`), and are not what a quantum computer breaks |
+| the connection to the server | can | read recorded TLS traffic, if the TLS key exchange was classical | nothing in galata-vault: TLS is the deployment's. What it finds there is what the server stores, ciphertext and signatures, and no key that decrypts |
+| the tailnet under `gv-web` | can | read recorded sessions of the hosted UI, values revealed in a page and passphrases typed into it included, if the tailnet's key exchange was classical | nothing in galata-vault: the hosted UI relies on the tailnet for transport (`hosted-ui.md`) |
+| a token of a classical vault | can | open the token's bundle from a recorded copy, and so read what that generation held | nothing, until the vault is rotated to a hybrid generation |
+
+A forged signature needs a quantum computer at the time of the attack; a
+recorded ciphertext needs one only eventually. That is why encryption moved
+first. Hybrid signatures are not built.
+
 ### A network attacker
 
 | | What | Enforced by |
@@ -197,7 +228,9 @@ behind each control, are in [hosted-ui.md](hosted-ui.md).
 - Side channels on the client host: timing, cache, power, swap and core
   dumps beyond what the CLI already limits.
 - Availability against a malicious server or network.
-- Post-quantum attackers: X25519 and Ed25519 throughout.
+- Post-quantum forgery: every signature is Ed25519. What a hybrid vault
+  does and does not withstand is in "An attacker who records ciphertext now
+  and has a quantum computer later".
 - The local UI's browser-side risks, which have their own review
   (`docs/local-ui.md`).
 - The hosted UI's browser-side risks (a compromised browser or extension on
@@ -261,6 +294,7 @@ no external witness. So:
 
 | README claim | Supported by |
 |---|---|
+| New vaults are hybrid post-quantum, and `gv rotate` upgrades an older one; this covers what is encrypted from then on, not signatures, the connection to the server or the hosted UI, or ciphertext copied before the upgrade. | the recorded-ciphertext rows |
 | "The server stores only ciphertext, and everything you rely on from it is signed by keys it does not hold." | malicious server: cannot read, substitute, forge or move; stolen dump: cannot decrypt |
 | The server cannot decrypt, substitute a key, forge a record or rewrite the tree unnoticed. | malicious server rows; tree: the children record row |
 | The server build cannot link decryption code. | stolen dump and malicious server rows; ARCHITECTURE.md invariants (`scripts/check-server-linkage.sh`) |

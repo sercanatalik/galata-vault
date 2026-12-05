@@ -1,10 +1,12 @@
 //! The enrolment exchange between `gv enroll` on an application host and the
 //! hosted UI: what each side sends, and the two things both sides compute.
 //!
-//! A host makes an X25519 key pair and sends the public half with a name.
-//! A person approves the request in the hosted UI, which mints a token and
-//! encrypts it to that public key. Only the host can open it, so the token
-//! never passes through a page, a clipboard or a person.
+//! A host makes a hybrid key pair (ML-KEM-768 with X25519, as a vault's
+//! keys are) and sends the public half with a name. A person approves the
+//! request in the hosted UI, which mints a token and encrypts it to that
+//! public key. Only the host can open it, so the token never passes through
+//! a page, a clipboard or a person, and a recording of the exchange opens
+//! with neither key broken alone.
 //!
 //! This module is the wire only: no listener, no page and no file. `gv`
 //! links it without linking anything of the hosted UI. It is not part of the
@@ -14,16 +16,24 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::keys::KemSecret;
+use crate::proto::ids::{B64, KemPub};
+
 /// The marker every body of the exchange carries. A body with another is
-/// refused: the two sides are different releases.
-pub const MARKER: &str = "gv-enroll v1";
+/// refused: the two sides are different releases. Version 1 was the same
+/// exchange with an X25519 host key; it is not served.
+pub const MARKER: &str = "gv-enroll v2";
+
+/// The release in which the exchange became version 2.
+pub const SINCE: &str = "0.7.0";
 
 /// The three routes of the enrolment listener.
 pub const REQUEST: &str = "/request";
 pub const COLLECT: &str = "/collect";
 pub const DONE: &str = "/done";
 
-/// The largest body the enrolment listener reads.
+/// The largest body the enrolment listener reads. A request carries the
+/// host's 1216-byte public key in base64, 1622 characters.
 pub const MAX_BODY: usize = 4 * 1024;
 
 /// What was wrong with a body, a key or a name. It never quotes a secret.
@@ -51,7 +61,7 @@ pub struct Request {
     pub v: String,
     /// The application's name, as the owner will see it.
     pub name: String,
-    /// The host's public key: an age X25519 recipient.
+    /// The host's hybrid public key: 1216 bytes, base64url.
     pub public: String,
     /// The id of the token this one replaces, from the host's token file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +153,8 @@ pub fn check_marker(v: &str) -> Result<(), EnrollError> {
         Ok(())
     } else {
         Err(EnrollError::new(format!(
-            "this is {MARKER}, and the other side sent another version: the two are different releases"
+            "this is {MARKER}, and the other side sent another version: the two are different \
+             releases. Version 2 began with {SINCE}; update the older side"
         )))
     }
 }
@@ -169,16 +180,17 @@ pub fn check_name(name: &str) -> Result<(), EnrollError> {
 
 /// The host's key pair. The private half never leaves the process that
 /// made it, and is never written.
-pub struct HostKey(age::x25519::Identity);
+pub struct HostKey(KemSecret);
 
 impl HostKey {
     pub fn generate() -> HostKey {
-        HostKey(age::x25519::Identity::generate())
+        HostKey(KemSecret::from_bytes(crate::keys::random_seed()))
     }
 
-    /// The public half, as it is sent.
+    /// The public half, as it is sent: 1216 bytes in unpadded base64url.
     pub fn public(&self) -> String {
-        self.0.to_public().to_string()
+        let public = self.0.public().expect("a generated seed has a public key");
+        B64::encode_str(public.as_bytes())
     }
 
     /// The code the host shows, for the owner to compare.
@@ -198,7 +210,7 @@ impl HostKey {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(sealed.trim())
             .map_err(|_| EnrollError::new("what was collected is not a grant"))?;
-        let plain = Zeroizing::new(age::decrypt(&self.0, &bytes).map_err(|_| not_ours())?);
+        let plain = self.0.open(&bytes).map_err(|_| not_ours())?;
         if plain.len() > MAX_BODY {
             return Err(EnrollError::new("what was collected is not a grant"));
         }
@@ -215,21 +227,30 @@ impl std::fmt::Debug for HostKey {
     }
 }
 
-fn recipient(public: &str) -> Result<age::x25519::Recipient, EnrollError> {
-    public
-        .parse::<age::x25519::Recipient>()
-        .map_err(|_| EnrollError::new("the public key is not an age X25519 recipient"))
+/// A host's public key as sent, checked: the right length, and a key age
+/// accepts (a malformed ML-KEM key or a low-order X25519 part is refused).
+fn recipient(public: &str) -> Result<KemPub, EnrollError> {
+    let bad = || {
+        EnrollError::new(format!(
+            "the public key is not a hybrid (ML-KEM-768 with X25519) key; a host on a release \
+             before {SINCE} sends another kind and must be updated"
+        ))
+    };
+    let bytes = B64::decode_str(public).map_err(|_| bad())?;
+    let key = KemPub::from_slice(&bytes).ok_or_else(bad)?;
+    crate::keys::kem_recipient(&key).map_err(|_| bad())?;
+    Ok(key)
 }
 
 /// The code of a public key: 40 bits of its hash, as two groups of four.
 /// Both sides derive it, so it is never sent, and a request that shows the
 /// owner's host's code was made with that host's key.
 pub fn code(public: &str) -> Result<String, EnrollError> {
-    // Parsed and printed again, so one key has one spelling and one code.
-    let canonical = recipient(public)?.to_string();
+    // Over the key's bytes, not its spelling: one key, one code.
+    let key = recipient(public)?;
     let mut h = Sha256::new();
-    h.update(b"gv-enroll v1 code\n");
-    h.update(canonical.as_bytes());
+    h.update(b"gv-enroll v2 code\n");
+    h.update(key.as_bytes());
     let digest = h.finalize();
     // Crockford's base32: no I, L, O or U, so it reads aloud and across
     // two screens.
@@ -257,7 +278,7 @@ pub fn seal(public: &str, grant: &Grant) -> Result<String, EnrollError> {
             .map_err(|_| EnrollError::new("the grant could not be written"))?,
     );
     use base64::Engine;
-    let sealed = age::encrypt(&to, &plain)
+    let sealed = crate::keys::kem_seal(&to, &plain)
         .map_err(|_| EnrollError::new("the grant could not be encrypted"))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(sealed))
 }
@@ -266,11 +287,8 @@ pub fn seal(public: &str, grant: &Grant) -> Result<String, EnrollError> {
 mod tests {
     use super::*;
 
-    const SECRET: &str =
-        "AGE-SECRET-KEY-1GQ9778VQXMMJVE8SK7J6VT8UJ4HDQAJUVSFCWCM02D8GEWQ72PVQ2Y5J33";
-
     fn fixed() -> HostKey {
-        HostKey(SECRET.parse().unwrap())
+        HostKey(KemSecret::from_bytes(Zeroizing::new([7; 32])))
     }
 
     fn grant() -> Grant {
@@ -289,7 +307,7 @@ mod tests {
         // Fixed key, fixed code: a change here changes what two releases
         // show for one request.
         assert_eq!(code, super::code(&key.public()).unwrap());
-        assert_eq!(code, "KWKW-QH1M");
+        assert_eq!(code, "GDNR-YBRH");
         assert_eq!(code.len(), 9);
         assert_eq!(&code[4..5], "-");
         assert!(
@@ -297,13 +315,18 @@ mod tests {
                 .all(|c| c == '-' || (c.is_ascii_alphanumeric() && !"ILOU".contains(c))),
             "{code}"
         );
-        // Another key, another code; the same key spelled in capitals is
-        // the same key.
+        // Another key, another code.
         let other = HostKey::generate();
         assert_ne!(other.code(), code);
-        assert_eq!(super::code(&key.public().to_uppercase()).ok(), Some(code));
-        assert!(super::code("age1notakey").is_err());
+        assert_eq!(key.public().len(), 1622);
+        // What a version 1 host sent, an X25519 recipient, is not a key
+        // here, and the refusal names the release to update to.
+        let e = super::code("age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p")
+            .unwrap_err();
+        assert!(e.to_string().contains(SINCE), "{e}");
         assert!(super::code("").is_err());
+        // The right length is not enough: a key age refuses is refused.
+        assert!(super::code(&B64::encode_str(&[0xff; KemPub::LEN])).is_err());
     }
 
     #[test]
@@ -325,13 +348,16 @@ mod tests {
     #[test]
     fn a_body_of_another_version_is_refused() {
         assert!(check_marker(MARKER).is_ok());
-        let e = check_marker("gv-enroll v2").unwrap_err();
-        assert!(e.to_string().contains(MARKER), "{e}");
+        let e = check_marker("gv-enroll v1").unwrap_err();
+        assert!(
+            e.to_string().contains(MARKER) && e.to_string().contains(SINCE),
+            "{e}"
+        );
 
         // A grant of another version does not become a token file.
         let key = fixed();
         let mut later = grant();
-        later.v = "gv-enroll v2".to_owned();
+        later.v = "gv-enroll v3".to_owned();
         let sealed = seal(&key.public(), &later).unwrap();
         assert!(key.open(&sealed).is_err());
 

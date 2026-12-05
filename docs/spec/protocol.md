@@ -16,7 +16,7 @@ in signatures.md.
   generation through its owner bundle.
 - **Token holder:** whoever holds a `gvt1_` token string (formats.md#2.4).
   The string names the token id, the vault id and the token secret; the
-  holder derives `token_auth` and `token_box` (keys.md#6). Its scope decides
+  holder derives `token_auth`, `token_box` and `token_kem` (keys.md#6). Its scope decides
   which keys its bundle holds (records.md#2.2).
 - **Server:** stores ciphertext, signatures and public keys, enforces
   scopes, preconditions and quotas, and computes the audit chain. It holds no
@@ -24,8 +24,8 @@ in signatures.md.
   client can verify.
 
 A client MAY keep state between sessions, and a client that does detects
-more (§12): for each vault, the descriptor generation and hash it verified,
-the latest version of each record it read, and the last audit head it
+more (§12): for each vault, the descriptor generation, hash and version it
+verified, the latest version of each record it read, and the last audit head it
 verified. The SDKs let the caller supply and receive these pins.
 
 <a id="2"></a>
@@ -38,10 +38,18 @@ verified. The SDKs let the caller supply and receive these pins.
 3. If the capabilities set `proof_of_work`, or the server answered 404
    (older than the document), it obtains and solves a challenge
    (hosted.md#2); otherwise it sends none.
-4. It generates generation 1's five keys (keys.md#7), a descriptor for
-   generation 1 with a zero `prev_hash` (records.md#1), signs it, and seals
-   and signs its own bundle (records.md#2).
-5. It sends `POST /v1/vaults` with the vault id, both owner public keys, the
+4. A new vault is hybrid. If the capabilities do not advertise the hybrid
+   formats (`formats.descriptor`, `formats.bundle` and `formats.children`
+   all at least 2, http-api.md#6), the client MUST refuse to create the
+   vault, sending nothing (`unsupported_by_client`): a vault created
+   classical there would hold ciphertext a later quantum computer opens,
+   with nothing saying so. A vault that already exists at the id is not
+   being created, and is reported as existing.
+5. It generates generation 1's five keys, the two encryption keys hybrid
+   (keys.md#7), a version 2 descriptor for generation 1 with a zero
+   `prev_hash` (records.md#1), signs it, and seals its own bundle to its
+   `owner_kem` key and signs it (records.md#2).
+6. It sends `POST /v1/vaults` with the vault id, both owner public keys, the
    signed descriptor, the owner bundle and any solved challenge, signed as
    the owner (signatures.md#2).
 
@@ -50,30 +58,43 @@ challenge when it asks for proof of work); that the vault id is the hash of
 the owner signing key (`vault_id_mismatch`); that the request is signed by
 that key for that vault (the uniform 401); that the descriptor verifies for
 the vault and is generation 1 with a zero previous hash; that the owner
-bundle is owner-signed for generation 1; then it spends the challenge and
-the nonce and stores the vault. A vault id that exists is `conflict`.
+bundle is owner-signed for generation 1; that, under a version 2
+descriptor, the owner bundle is an age file (`invalid_request`,
+records.md#2.3); then it spends the challenge and the nonce and stores the
+vault. A vault id that exists is `conflict`. A server accepts a version 1
+descriptor at creation as before: which kind to create is the client's rule.
 
-6. The owner then writes an empty children record at version 1
-   (records.md#5), under `If-None-Match: *`.
+7. The owner then writes an empty children record at version 1
+   (records.md#5), under `If-None-Match: *`, of the format version its vault
+   calls for (2 in a hybrid vault).
 
 Nobody else can create a vault at this id, even after it expires, because
 the id is the hash of the owner's signing key. Conformance: the
-"capabilities" and "vault lifecycle" cases (README.md#6).
+"capabilities", "vault lifecycle" and "a hybrid vault is created" cases
+(README.md#6).
 
 <a id="3"></a>
 ## 3. Minting a token
 
 1. The owner generates a random 16-byte token id and a random 32-byte token
-   secret, and derives `token_auth` and `token_box` (keys.md#6).
-2. It seals the bundle of the scope's kind (records.md#2.2) to the token's
-   `token_box` public key and signs it for this vault, token id, scope and
-   the current generation (records.md#2.4).
+   secret, and derives `token_auth`, `token_box` and `token_kem`
+   (keys.md#6).
+2. It seals the bundle of the scope's kind (records.md#2.2) and signs it for
+   this vault, token id, scope and the current generation (records.md#2.4):
+   to the token's `token_box` public key in a classical vault, to its
+   `token_kem` public key in a hybrid one (records.md#2.3).
 3. It signs the token's record: its scope and its `token_box` public key
    (signatures.md#4.1).
-4. It sends `POST /v1/tokens`, owner-signed, with the token id, both public
+4. In a hybrid vault, and in a classical vault on a server that advertises
+   the hybrid formats, it also signs the token's hybrid key record: its
+   scope and its `token_kem` public key (signatures.md#4.2). A token minted
+   this way in a classical vault follows the vault when it becomes hybrid
+   without its holder registering anything (§8.1).
+5. It sends `POST /v1/tokens`, owner-signed, with the token id, both public
    keys, the scope, the TTL, an optional allow-list, the generation, the
-   signed bundle and the record.
-5. It shows the `gvt1_` string once.
+   signed bundle, the record, and `kem_pub` with `kem_record_sig` when step
+   4 applies.
+6. It shows the `gvt1_` string once.
 
 A client MUST NOT mint against a server whose capabilities do not advertise
 `token_record` (http-api.md#6): the record would be lost, and the token
@@ -82,8 +103,12 @@ could not be checked at the next rotation.
 The server MUST refuse a registration not signed by the owner (`forbidden`
 for a token), a bundle whose owner signature does not verify for this token,
 scope and generation (`bad_signature`), a record whose owner signature does
-not verify for this token, scope and box key (`bad_signature`), a generation
-that is not current
+not verify for this token, scope and box key (`bad_signature`), a hybrid
+key sent without its record or a record without its key (`invalid_request`),
+a hybrid key record whose owner signature does not verify for this token,
+scope and hybrid key (`bad_signature`), in a hybrid vault a registration
+with no hybrid key or with a bundle that is not an age file
+(`invalid_request`), a generation that is not current
 (`stale_generation`), an allow-list on any scope but `read`
 (`invalid_request`), and a TTL above the scope's maximum (`ttl_too_long`). A
 TTL of 0 takes the scope's default. Defaults and maximums:
@@ -93,9 +118,10 @@ TTL of 0 takes the scope's default. Defaults and maximums:
 | `admin` | 1 day | 30 days |
 | every other scope | 90 days | 365 days |
 
-The server stores the token id, scope, expiry, allow-list, both public keys
-and the signed bundle. It never receives the token secret, and nothing it
-stores derives `token_box`. A request body naming a scope the server does
+The server stores the token id, scope, expiry, allow-list, both public keys,
+the signed bundle, the record and, when sent, the hybrid key with its
+record. It never receives the token secret, and nothing it stores derives
+`token_box` or `token_kem`. A request body naming a scope the server does
 not know is refused (`invalid_request`, http-api.md#7).
 
 <a id="4"></a>
@@ -108,7 +134,9 @@ not know is refused (`invalid_request`, http-api.md#7).
 2. `GET /v1/vault`, owner-signed. The status MUST name the derived vault id,
    the owner's own signing and box public keys (`key_mismatch`).
 3. The descriptor MUST verify from the derived vault id (records.md#1.4),
-   and name the generation the status reports.
+   and name the generation the status reports. Its version says whether the
+   generation is classical or hybrid, and so which of the owner's keys opens
+   the bundle and the children record.
 4. The owner bundle MUST open (records.md#2.5) and hold exactly the
    descriptor's keys.
 5. The client applies its pins (§12).
@@ -126,12 +154,44 @@ not know is refused (`invalid_request`, http-api.md#7).
 5. The verification chain: the pinned vault id (from the token string) → the
    owner signing key, which MUST hash to it → the descriptor, which MUST
    verify (records.md#1.4) → the bundle, which MUST open for this token,
-   scope and generation (records.md#2.5) → the keys, which MUST be the
-   descriptor's.
+   scope and generation with the token's key of the descriptor's kind
+   (records.md#2.5) → the keys, which MUST be the descriptor's.
 6. The client applies its pins (§12).
 
 Only after these steps may a client encrypt, verify or decrypt anything for
 the vault.
+
+<a id="4.3"></a>
+### 4.3 Registering a hybrid key
+
+A token minted before hybrid vaults has no hybrid key on record, and the
+rotation that makes its vault hybrid has nothing to seal its bundle to
+(§8.1). Its holder supplies one when it opens the vault:
+
+1. After §4.2, if the vault is classical, the answer's `kem_registered` is
+   false and the server advertises the hybrid formats, the client derives
+   `token_kem` (keys.md#6) and computes the proof for its public key with
+   the keys of the bundle it just opened (keys.md#6.1).
+2. It sends `PUT /v1/tokens/self/kem`, token-signed, with `kem_pub` and the
+   proof.
+
+This is best effort: the vault is open either way, and a failure is not
+reported to the caller. A token that never registers is named by the
+owner's rotation (§8.1).
+
+The server MUST refuse a registration by the owner (`invalid_request`: the
+owner derives its own hybrid key), and a proof whose generation is not the
+vault's current one (409 `stale_generation`). It accepts a registration
+**once**: a token for which the owner has signed a hybrid key record, or
+which has a hybrid key on record with a proof for the current generation,
+cannot replace its key (409 `conflict`). A proof for an earlier generation
+no longer counts: the owner can only check a proof against the generation
+it rotates from (keys.md#6.1), so after any rotation that did not give the
+token a record, `kem_registered` reads false again, the holder's next open
+registers again, and the server accepts it. The server cannot check the
+proof and does not try; it stores the key and the proof and returns both
+with the token list for the owner to check. Conformance: "a token registers
+its hybrid key once" (README.md#6).
 
 <a id="5"></a>
 ## 5. Reading
@@ -260,9 +320,102 @@ and the batch is complete (`incomplete_rotation`): every retained version exactl
 once with its write time and tombstone flag, every revoked token in the
 vault, and exactly one resealed bundle for every surviving token. It then
 applies the batch in one transaction, journaled (http-api.md#2). A server's
-request body limit MUST allow the largest batch its quotas allow. After a
-rotation, token holders re-open their bundle (§4.2) to use the new
-generation. Conformance: "rotation that revokes a token" (README.md#6).
+request body limit MUST allow the largest batch its quotas allow, hybrid
+bundles and a hybrid descriptor included, and each retained version
+resealed to a hybrid key: the rotation of §8.1 carries every value about
+1.5 kB larger than the server stores it, and a rotation is not held to the
+vault's byte quota. After a rotation, token holders
+re-open their bundle (§4.2) to use the new generation. Conformance:
+"rotation that revokes a token" (README.md#6).
+
+<a id="8.1"></a>
+### 8.1 Rotation to a hybrid generation
+
+The next generation is of the kind the owner's client chooses, within two
+rules: a hybrid vault's next generation is hybrid, always; and a classical
+vault's next generation is hybrid when the server advertises the hybrid
+formats (http-api.md#6), classical otherwise. There is no separate upgrade
+operation: the rotation of §8 that takes a classical vault to a version 2
+descriptor is the upgrade. Against a server that does not advertise the
+hybrid formats a classical vault keeps rotating classically, and the client
+SHOULD say that updating the server and rotating again makes the vault
+hybrid.
+
+A hybrid batch differs from §8 in what every key is sealed to, and in three
+more steps:
+
+1. **Each surviving token's hybrid key is verified.** The token list is the
+   server's (§8 step 3), and so is the hybrid key it names for each token.
+   For each surviving token, after its record has been checked:
+   - if the list carries a hybrid key record (`kem_record_sig`), it MUST
+     verify with the owner's signing key for the token's scope and the
+     listed `kem_pub` (signatures.md#4.2), else the rotation stops
+     (`bad_signature`);
+   - otherwise, if the vault is becoming hybrid and the list carries a
+     proof (`kem_proof`) for the generation being rotated from, the owner
+     MUST verify it against the keys a token of the **signed** scope holds
+     in that generation (keys.md#6.1), else the rotation stops
+     (`bad_signature`). The owner then signs a hybrid key record for the
+     token and sends it with the token's resealed bundle, so the key cannot
+     change later;
+   - otherwise the token is **not ready**: it has no hybrid key the owner
+     can verify.
+2. **Tokens that are not ready are decided by the owner.** The client MUST
+   NOT seal a hybrid generation's keys to an unverified key, and MUST NOT
+   silently drop a token. One of:
+   - *refuse*: stop, naming the tokens, with nothing sent. The default for a
+     rotation the owner asked for;
+   - *revoke*: add them to the batch's `revoke` list, when the owner
+     explicitly chooses to leave them behind;
+   - *stay*: build a classical batch instead, leaving the vault classical
+     this time. For the rotation that follows a revocation (§11), which
+     must not wait for holders to register a key.
+3. **The children record moves in the same batch.** If the vault has a
+   children record and is becoming hybrid, the owner opens it, opens every
+   sealed child key and seals it again to its `owner_kem` key, and sends
+   the record as format version 2, sealed to `owner_kem` and signed for the
+   stored version + 1, as the batch's `children` (records.md#5.2). A
+   children write that lands between reading and rotating fails the batch
+   on its version, and the client rebuilds.
+
+Every secret and config version is re-encrypted to the hybrid keys, the
+owner bundle is sealed to `owner_kem`, and each surviving token's bundle to
+its verified `token_kem` key.
+
+The server checks, beyond §8:
+
+- the new descriptor's version is not lower than the current one's
+  (`key_mismatch`): a hybrid vault does not go back, though the descriptor
+  is owner-signed and links by hash;
+- under a version 2 descriptor, the owner bundle is an age file
+  (`invalid_request`);
+- a hybrid key record sent with a resealed bundle is for a token that has a
+  hybrid key on file (`invalid_request` if it has none), and is owner-signed
+  for the token's stored scope and that key (`bad_signature`); it is then
+  stored, and that key is final;
+- under a version 2 descriptor, every surviving token has an owner-signed
+  hybrid key record, stored already or sent in this batch, and a bundle
+  that is an age file (`incomplete_rotation`);
+- a `children` record in the batch is owner-signed (`bad_signature`) for
+  the version after the stored one (409 `version_mismatch`), and is applied
+  in the batch's transaction;
+- a batch that takes a classical vault to version 2 while a children record
+  is stored carries one (`incomplete_rotation`).
+
+The server cannot open a bundle or a children record, so it checks what it
+can see: the signatures, the age header, and that nothing is left behind.
+That each is sealed to the right hybrid key is the holder's check when it
+opens it (records.md#2.5, records.md#5.3).
+
+After the upgrade the client SHOULD tell the owner what it does not cover:
+values written before it were encrypted under X25519 alone, and a copy of
+that ciphertext taken from the server or a backup stays readable to whoever
+breaks X25519 (`docs/threat-model.md`).
+
+A client that predates hybrid vaults cannot read a version 2 descriptor and
+refuses the vault (`unknown_version`, records.md#1.1). Conformance: "a
+rotation makes a vault hybrid" and "a hybrid vault does not rotate back"
+(README.md#6).
 
 <a id="9"></a>
 ## 9. Rekey
@@ -274,10 +427,14 @@ operations; the server has no rekey operation and no rekey proof
 1. The owner generates a fresh random node key; every node below derives
    from it (keys.md#4).
 2. It creates every new vault (§2) and copies every record into it (§6),
-   re-encrypted and re-signed for the new vault.
+   re-encrypted and re-signed for the new vault. The new vaults are hybrid,
+   as every new vault is, whatever the old ones were; a rekey is refused
+   like any creation on a server that does not advertise the hybrid formats.
 3. It writes the new vaults' children records and, if it holds the parent's
    key, points the parent's children record at the new key as a `sealed`
-   entry (records.md#5, records.md#2.6).
+   entry (records.md#5, records.md#2.6), sealed as the parent's record is:
+   a classical parent holds the new key under its X25519 box key until the
+   parent itself is rotated to a hybrid generation (§8.1).
 4. It deletes the old vaults last (`DELETE /v1/vault`, journaled), which
    ends every token of theirs.
 
@@ -311,7 +468,9 @@ children record is owner-only" (README.md#6) checks the server's side.
   verify; only the server's refusal to authenticate the token stops it.
 - Revoking with rotation (§8, the `revoke` list) moves the vault to fresh
   keys in the same step, so the revoked token's keys open and sign nothing
-  stored afterwards.
+  stored afterwards. This rotation makes a classical vault hybrid when
+  every surviving token is ready, and otherwise leaves it classical rather
+  than wait (§8.1, *stay*).
 - `POST /v1/tokens/report` revokes a leaked token on proof of possession
   with its `token_auth` key (signatures.md#7), audited as `token_report`.
   The token string is never sent.
@@ -333,6 +492,13 @@ A client that keeps state for a vault MUST refuse:
 - a newer descriptor that does not follow the pinned one through an unbroken
   chain of owner-signed descriptors (`GET /v1/vault/descriptors`,
   records.md#1.3);
+- a descriptor whose version is lower than the pinned one's, or a chain in
+  which any descriptor's version is lower than its predecessor's
+  (`key_mismatch`). The pin records the descriptor version; a pin written
+  before it did is of a version 1 descriptor. This refusal holds though the
+  descriptor is correctly owner-signed and linked: the signature is
+  Ed25519, and a hybrid vault is not to rest on that alone for staying
+  hybrid;
 - a latest version of a record lower than one it read (`version_rollback`);
 - a record whose signed version differs from the version the server reports
   for it;

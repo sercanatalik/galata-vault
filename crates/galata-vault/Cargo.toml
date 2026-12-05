@@ -125,6 +125,9 @@ zeroize.workspace = true
 # `test-util`. A dev-dependency on itself is how a crate turns a feature on
 # for its tests only: `cargo test` gets it, a published build never does.
 galata-vault = { path = ".", features = ["test-util"] }
+# A unit test builds an age header by hand, with a stanza age's own
+# encryptor would not write. Tests only; age already brings the crate in.
+age-core = "=0.13.0"
 rlimit.workspace = true
 gv-adversary = { path = "../gv-adversary" }
 http-body-util.workspace = true

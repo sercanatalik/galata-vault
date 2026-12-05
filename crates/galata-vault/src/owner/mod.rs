@@ -37,7 +37,7 @@ mod env;
 pub(crate) mod kit;
 mod rekey;
 
-pub use crate::seal::Unsigned;
+pub use crate::seal::{NotReady, Unsigned};
 pub use crate::vault::Rotated;
 pub use env::{Environment, MintedToken, Revocation, TokenInfo};
 pub use kit::{KIT_VERSION, Kit, KitKind, default_file_name};
@@ -375,11 +375,12 @@ impl Owner {
                 })?;
                 match &entry.mode {
                     ChildMode::Derived => key.child(seg),
-                    ChildMode::Sealed { key_ct } => {
-                        parent.owner()?.open_child_key(&key_ct.0).map_err(|e| {
+                    ChildMode::Sealed { key_ct } => parent
+                        .owner()?
+                        .open_child_key(&key_ct.0, record.is_hybrid())
+                        .map_err(|e| {
                             Error::key(e, format!("{child}'s sealed key does not open"))
-                        })?
-                    }
+                        })?,
                 }
             } else {
                 key.child(seg)
@@ -546,7 +547,7 @@ impl Owner {
                 let next = match &entry.mode {
                     ChildMode::Derived => (child, key.child(&entry.seg), false, Some(key.clone())),
                     ChildMode::Sealed { key_ct } => {
-                        match vault.owner()?.open_child_key(&key_ct.0) {
+                        match vault.owner()?.open_child_key(&key_ct.0, record.is_hybrid()) {
                             Ok(k) => (child, k, true, Some(key.clone())),
                             Err(e) => {
                                 self.events.warning(&Warning::SealedKeyUnopenable {
@@ -834,7 +835,10 @@ impl Owner {
             self.state.pins.remove(&vault.vault_id.to_hex());
             self.state.audit.remove(&vault.vault_id.to_hex());
         }
-        let owner_box = vault.owner()?.box_pub();
+        let owner_box = vault
+            .owner()?
+            .seal_key(vault.is_hybrid())
+            .map_err(|e| Error::key(e, format!("{path}: the owner's key")))?;
 
         let project = self.state.project(path)?.clone();
         let mut entries = Vec::new();

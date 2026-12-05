@@ -7,7 +7,8 @@ with the Rust crates. See `docs/spec/README.md#5`.
     uv run --with cryptography --with pynacl scripts/vectors/generate.py --check  # regenerate and diff
 
 Before generating anything it checks its age implementation against the
-vendored C2SP CCTV vectors (`testdata/cctv/age/`), and stops if one disagrees.
+vendored C2SP CCTV vectors (`testdata/cctv/age/`), and its written-out ML-KEM
+encapsulation against OpenSSL's decapsulation, and stops if either disagrees.
 `--check` writes nothing; it exits 1 if any committed file differs from what
 it generates, naming the file.
 """
@@ -23,7 +24,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
-from gvvectors import cctv  # noqa: E402
+from gvvectors import cctv, mlkem  # noqa: E402
 from gvvectors.cases import VectorFile  # noqa: E402
 from gvvectors.constructs import ALL  # noqa: E402
 
@@ -37,6 +38,7 @@ def main() -> int:
     count, covered = cctv.run(ROOT / "testdata" / "cctv" / "age" / "testdata")
     outcomes = ", ".join(f"{k}: {v}" for k, v in sorted(covered.items()))
     print(f"cctv age: {count} vectors agree ({outcomes})")
+    print(f"ml-kem: {mlkem.self_check()} keys agree with OpenSSL")
 
     failed = False
     total = 0

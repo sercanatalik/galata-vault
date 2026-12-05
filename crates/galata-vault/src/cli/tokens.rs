@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::keys::TokenKeys;
-use crate::owner::{Owner, RekeyOutcome, RetiresAllTokens, Unsigned};
+use crate::owner::{NotReady, Owner, RekeyOutcome, RetiresAllTokens, Unsigned};
 use crate::proto::codec::FormatError;
 use crate::proto::ids::TokenId;
 use crate::proto::path::EnvPath;
@@ -82,8 +82,15 @@ pub fn ls(ctx: &mut Context, env: Option<&str>) -> anyhow::Result<()> {
         // Said only where it matters: a token the owner signed no record
         // for stops the next rotation.
         let unsigned = if t.signed { "" } else { "  unsigned" };
+        // The same for the upgrade: a token with no hybrid key on record
+        // stops the rotation that makes the vault hybrid.
+        let not_ready = if t.hybrid_ready {
+            ""
+        } else {
+            "  no hybrid key"
+        };
         ctx.out_line(&format!(
-            "{}  {:<6}  created {}  expires {}{only}{unsigned}",
+            "{}  {:<6}  created {}  expires {}{only}{unsigned}{not_ready}",
             t.id,
             t.scope.to_string(),
             fmt_time(t.created_at),
@@ -145,11 +152,16 @@ pub fn revoke(ctx: &mut Context, env: Option<&str>, id: &str, rotate: bool) -> a
     Ok(())
 }
 
-pub fn rotate(ctx: &mut Context, env: Option<&str>, unsigned: Unsigned) -> anyhow::Result<()> {
+pub fn rotate(
+    ctx: &mut Context,
+    env: Option<&str>,
+    unsigned: Unsigned,
+    not_ready: NotReady,
+) -> anyhow::Result<()> {
     let mut target = Target::select(ctx, env)?;
     target.owner_only("rotating a vault")?;
     let vault = target.open_owner()?;
-    let rotated = vault.rotate_with(unsigned)?;
+    let rotated = vault.rotate_plan(unsigned, not_ready)?;
     let label = vault.label().to_owned();
     target.done_owner(vault)?;
     ctx.say(&format!(
@@ -176,6 +188,26 @@ pub fn rotate(ctx: &mut Context, env: Option<&str>, unsigned: Unsigned) -> anyho
             rotated.adopted.len(),
             list(&rotated.adopted)
         ));
+    }
+    if !rotated.left_behind.is_empty() {
+        ctx.say(&format!(
+            "revoked {} token(s) whose holder had registered no hybrid key: {}",
+            rotated.left_behind.len(),
+            list(&rotated.left_behind)
+        ));
+    }
+    if rotated.upgraded {
+        ctx.say(&format!(
+            "{label} is now hybrid post-quantum (ML-KEM-768 with X25519), and stays so.\n\
+             What was written before this rotation was encrypted under X25519 alone. Anyone \
+             who copied that ciphertext from the server, or from a backup of it, can still \
+             read it if X25519 is ever broken: change the secrets that must outlive that."
+        ));
+    } else if !rotated.hybrid {
+        ctx.say(
+            "this server does not accept hybrid post-quantum vaults, so the new generation is \
+             X25519 as before. Update the server, then rotate again.",
+        );
     }
     Ok(())
 }

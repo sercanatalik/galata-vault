@@ -40,7 +40,7 @@ async fn a_vault_is_created_without_registration() {
     assert_eq!(d, v.descriptor);
     let bundle = v
         .owner
-        .open_own_bundle(&status.owner_bundle.unwrap(), 1)
+        .open_own_bundle(&status.owner_bundle.unwrap(), 1, false)
         .unwrap();
     assert!(bundle.matches(&d));
 }
@@ -272,7 +272,7 @@ async fn token_registration_is_validated() {
     let mut forged = Harness::registration(&v, &t, Scope::Meta, 0);
     forged.bundle = seal_for_scope(
         &NodeKey::generate().owner(),
-        &t.box_pub(),
+        &t.box_pub().into(),
         &t.id(),
         Scope::Meta,
         &v.full,
@@ -285,7 +285,7 @@ async fn token_registration_is_validated() {
     stale.generation = 2;
     stale.bundle = seal_for_scope(
         &v.owner,
-        &t.box_pub(),
+        &t.box_pub().into(),
         &t.id(),
         Scope::Meta,
         &FullBundle::generate(2),
@@ -434,7 +434,7 @@ async fn the_children_record_is_owner_only_signed_and_versioned() {
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let got: ChildrenBlob = h.fetch(&v.owner, "/v1/vault/children").await;
     assert_eq!(got.version, 2);
-    assert_eq!(v.owner.open_children(&got).unwrap(), record);
+    assert_eq!(v.owner.open_children(&got, false).unwrap(), record);
 
     let (rows, _) = h.store.audit_after(h.pk(&v), 0, 1000).unwrap();
     let writes = |result: AuditResult| {

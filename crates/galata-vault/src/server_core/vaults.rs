@@ -3,8 +3,8 @@
 
 use crate::backend::{NewVault, Precondition, RecordKind, SpentKind};
 use crate::proto::api::{
-    ChallengeRequest, CreateVaultRequest, CreateVaultResponse, DescriptorList, ErrorCode,
-    OWNER_SCOPE_CODE, OWNER_TOKEN_ID, PutSecretResponse, TokenSummary, VaultStatus,
+    AGE_HEADER, ChallengeRequest, CreateVaultRequest, CreateVaultResponse, DescriptorList,
+    ErrorCode, OWNER_SCOPE_CODE, OWNER_TOKEN_ID, PutSecretResponse, TokenSummary, VaultStatus,
 };
 use crate::proto::audit::{AuditAction, AuditEvent, AuditResult};
 use crate::proto::children::ChildrenBlob;
@@ -79,6 +79,13 @@ pub(crate) fn create(
         OWNER_SCOPE_CODE,
         1,
     )?;
+    // A hybrid generation's bundle is an age file to a hybrid key. The core
+    // cannot open it; it can refuse one that is plainly something else.
+    if descriptor.is_hybrid() && !body.owner_bundle.sealed.0.starts_with(AGE_HEADER) {
+        return Err(CoreError::invalid(
+            "a hybrid vault's owner bundle is sealed to the owner's hybrid key",
+        ));
+    }
 
     if let Some(admitted) = admitted {
         core.store().spend(
@@ -145,6 +152,7 @@ pub(crate) fn status(core: &Core, caller: &Caller) -> Result<CoreResponse, CoreE
                         t.allow_list,
                     )
                     .with_record(t.record_sig)
+                    .with_kem(t.kem_pub, t.kem_record_sig, t.kem_proof)
                 })
                 .collect(),
         )

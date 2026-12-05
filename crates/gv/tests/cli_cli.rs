@@ -1203,7 +1203,7 @@ fn a_parent_link_rolled_back_after_a_rekey_is_relinked() {
         .unwrap()
         .unwrap();
     let blob = server.store().children(acme.pk).unwrap().unwrap();
-    let mut record = owner.open_children(&blob).unwrap();
+    let mut record = owner.open_children(&blob, true).unwrap();
     record
         .set_mode(&Segment::new("dev").unwrap(), ChildMode::Derived)
         .unwrap();
@@ -1267,6 +1267,7 @@ fn a_copied_read_key_opens_nothing_after_revoke_rotate() {
             &me.owner_sign_pub,
             me.scope.get().unwrap(),
             descriptor.generation,
+            descriptor.is_hybrid(),
         )
         .unwrap();
     let copied = bundle.vault_secret().expect("a read token holds the key");
@@ -1409,7 +1410,7 @@ fn a_dump_of_every_server_artifact_holds_no_plaintext_paths_or_keys() {
             .unwrap()
             .unwrap();
         let full = owner
-            .open_own_bundle(&row.owner_bundle, row.generation)
+            .open_own_bundle(&row.owner_bundle, row.generation, true)
             .unwrap();
         needles.push((
             "a vault private key".into(),
@@ -1684,6 +1685,7 @@ fn a_copied_config_key_opens_nothing_after_revoke_rotate() {
             &me.owner_sign_pub,
             me.scope.get().unwrap(),
             descriptor.generation,
+            descriptor.is_hybrid(),
         )
         .unwrap()
     };
@@ -2410,4 +2412,227 @@ fn enroll_refuses_before_sending_anything() {
         "a refused enrolment connected to the address"
     );
     assert!(server.seen().is_empty(), "and to no vault server");
+}
+
+/// A project created before hybrid vaults is upgraded one environment at a
+/// time: `rotate` makes a vault hybrid, with its children record, and the
+/// rest of the tree stays as it was until it is rotated too. `status` says
+/// which is which, and a rekey makes the vaults it creates hybrid.
+#[test]
+fn a_project_from_before_hybrid_vaults_is_upgraded_one_rotation_at_a_time() {
+    const CLASSICAL: &[(&str, &str)] = &[("GV_TEST_CLASSICAL_VAULTS", "1")];
+    let server = Server::start();
+    let gv = Gv::new(&server);
+    let old = |args: &[&str], stdin: &[u8]| {
+        let out = gv.run_with(args, stdin, CLASSICAL);
+        assert!(
+            out.status.success(),
+            "gv {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    old(&["init", "acme", "--server", &server.url], b"saved\n");
+    old(&["env", "add", "acme/dev"], b"");
+    old(&["env", "add", "acme/dev/eu"], b"");
+    gv.set("acme/dev", "DEV_ONLY", "d1");
+    gv.set("acme/dev/eu", "EU", "e1");
+    let token = gv
+        .ok(
+            &["token", "mint", "--scope", "read", "--env", "acme/dev"],
+            b"",
+        )
+        .trim()
+        .to_owned();
+    let status = |env: &str| gv.ok(&["status", "--env", env], b"");
+    for env in ["acme", "acme/dev", "acme/dev/eu"] {
+        let text = status(env);
+        assert!(
+            text.contains("encryption   X25519 (not post-quantum"),
+            "{text}"
+        );
+    }
+
+    // One rotation: this vault becomes hybrid, and says what that does not
+    // cover.
+    let out = gv.run(&["rotate", "--env", "acme/dev"], b"");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("rotated acme/dev to generation 2")
+            && err.contains("now hybrid post-quantum")
+            && err.contains("copied that ciphertext"),
+        "{err}"
+    );
+    assert!(status("acme/dev").contains("encryption   hybrid post-quantum"));
+    // A mixed project: its parent and its child are as they were.
+    for env in ["acme", "acme/dev/eu"] {
+        assert!(status(env).contains("X25519 (not post-quantum"), "{env}");
+    }
+    // Everything still reads: the vault itself, the child reached through
+    // its resealed children record, and the token minted before.
+    assert_eq!(gv.get("acme/dev", "DEV_ONLY"), "d1");
+    assert_eq!(gv.get("acme/dev/eu", "EU"), "e1");
+    let out = Gv::new(&server).run_with(
+        &["get", "DEV_ONLY"],
+        b"",
+        &[("GV_TOKEN", &token), ("GV_SERVER", &server.url)],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "d1");
+    // The children record went with the vault: sealed to the owner's hybrid
+    // key now, and no longer openable as the classical one.
+    let dev = gv.held_key("acme").child(&Segment::new("dev").unwrap());
+    let row = server
+        .store()
+        .vault_by_id(&dev.owner().vault_id())
+        .unwrap()
+        .unwrap();
+    let blob = server.store().children(row.pk).unwrap().unwrap();
+    assert!(dev.owner().open_children(&blob, false).is_err());
+    assert!(dev.owner().open_children(&blob, true).unwrap().is_hybrid());
+
+    // Rotating again is an ordinary rotation of a hybrid vault.
+    let out = gv.run(&["rotate", "--env", "acme/dev"], b"");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && !err.contains("now hybrid"), "{err}");
+    assert_eq!(gv.get("acme/dev/eu", "EU"), "e1");
+
+    // A rekey creates hybrid vaults, here for a classical environment under
+    // a hybrid one.
+    let out = gv.run(&["rekey", "acme/dev/eu", "--kit", "eu.gvkit"], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(status("acme/dev/eu").contains("encryption   hybrid post-quantum"));
+    assert_eq!(gv.get("acme/dev/eu", "EU"), "e1");
+    // And for a hybrid one under the classical root.
+    let out = gv.run(&["rekey", "acme/dev", "--kit", "dev.gvkit"], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(status("acme/dev").contains("encryption   hybrid post-quantum"));
+    assert_eq!(gv.get("acme/dev", "DEV_ONLY"), "d1");
+    assert_eq!(gv.get("acme/dev/eu", "EU"), "e1");
+    assert!(status("acme").contains("X25519 (not post-quantum"));
+}
+
+/// A token whose holder has not opened the vault with a current client has
+/// no hybrid key: the upgrade names it and stops, and `--revoke-not-ready`
+/// leaves it behind.
+#[test]
+fn a_token_with_no_hybrid_key_stops_the_upgrade_until_it_is_left_behind() {
+    const CLASSICAL: &[(&str, &str)] = &[("GV_TEST_CLASSICAL_VAULTS", "1")];
+    let server = Server::start();
+    let gv = Gv::new(&server);
+    let out = gv.run_with(
+        &["init", "acme", "--server", &server.url],
+        b"saved\n",
+        CLASSICAL,
+    );
+    assert!(out.status.success());
+    let out = gv.run_with(&["env", "add", "acme/dev"], b"", CLASSICAL);
+    assert!(out.status.success());
+    gv.set("acme/dev", "K", "v");
+    let mint = || {
+        gv.ok(
+            &["token", "mint", "--scope", "read", "--env", "acme/dev"],
+            b"",
+        )
+        .trim()
+        .to_owned()
+    };
+    let (used, unused) = (mint(), mint());
+    let id = |t: &str| TokenKeys::parse(t).unwrap().id().to_hex();
+    // As tokens minted by a release before hybrid vaults: nothing on record.
+    let db = rusqlite::Connection::open(server.dir.path().join("vault.db")).unwrap();
+    db.execute(
+        "UPDATE tokens SET kem_pub = NULL, kem_record_sig = NULL",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let ls = gv.ok(&["token", "ls", "--env", "acme/dev"], b"");
+    assert_eq!(ls.matches("no hybrid key").count(), 2, "{ls}");
+    assert!(
+        gv.ok(&["status", "--env", "acme/dev"], b"")
+            .contains("2 with no hybrid key yet")
+    );
+
+    // One holder starts on this release, and its token registers a key.
+    let read = |token: &str| {
+        Gv::new(&server).run_with(
+            &["get", "K"],
+            b"",
+            &[("GV_TOKEN", token), ("GV_SERVER", &server.url)],
+        )
+    };
+    assert!(read(&used).status.success());
+    let ls = gv.ok(&["token", "ls", "--env", "acme/dev"], b"");
+    assert_eq!(ls.matches("no hybrid key").count(), 1, "{ls}");
+
+    // Revoking a leaked token rotates at once: it does not wait for the
+    // holders that have no hybrid key, and the vault stays as it was.
+    let leaked = mint();
+    let out = gv.run(
+        &[
+            "token",
+            "revoke",
+            &id(&leaked),
+            "--rotate",
+            "--env",
+            "acme/dev",
+        ],
+        b"",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        gv.ok(&["status", "--env", "acme/dev"], b"")
+            .contains("X25519 (not post-quantum")
+    );
+    assert!(!read(&leaked).status.success());
+    // The proof the first holder made was keyed by the old generation's
+    // bundle: it counts for nothing now, and the token registers again the
+    // next time it is used.
+    let ls = gv.ok(&["token", "ls", "--env", "acme/dev"], b"");
+    assert_eq!(ls.matches("no hybrid key").count(), 2, "{ls}");
+    assert!(read(&used).status.success());
+    let ls = gv.ok(&["token", "ls", "--env", "acme/dev"], b"");
+    assert_eq!(ls.matches("no hybrid key").count(), 1, "{ls}");
+
+    let err = gv.fail(&["rotate", "--env", "acme/dev"], b"");
+    assert!(
+        err.contains(&id(&unused))
+            && !err.contains(&id(&used))
+            && err.contains("--revoke-not-ready"),
+        "{err}"
+    );
+    let out = gv.run(&["rotate", "--env", "acme/dev", "--revoke-not-ready"], b"");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("revoked 1 token(s) whose holder had registered no hybrid key")
+            && err.contains(&id(&unused))
+            && err.contains("now hybrid post-quantum"),
+        "{err}"
+    );
+    let out = read(&used);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "v");
+    assert!(!read(&unused).status.success());
 }

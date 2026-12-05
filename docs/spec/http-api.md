@@ -52,15 +52,16 @@ generation).
 |---|---|---|---|---|---|---|
 | GET | `/v1/capabilities` | none | — | — | `Capabilities` | 200. Identical for every caller (#6). |
 | POST | `/v1/challenges` | none | — | `ChallengeRequest` | `ChallengeResponse` | 200. Served only while capabilities set `proof_of_work`; otherwise 404 `not_found` (hosted.md#2.1). |
-| POST | `/v1/vaults` | owner | — (signed by the owner key being registered) | `CreateVaultRequest` | `CreateVaultResponse` | 201. 409 `conflict` if the vault exists; `vault_id_mismatch`, `bad_signature`, `key_mismatch`, `invalid_request` for a descriptor that is not a first generation; proof-of-work errors (hosted.md#2.3). |
+| POST | `/v1/vaults` | owner | — (signed by the owner key being registered) | `CreateVaultRequest` | `CreateVaultResponse` | 201. 409 `conflict` if the vault exists; `vault_id_mismatch`, `bad_signature`, `key_mismatch`, `invalid_request` for a descriptor that is not a first generation, or a hybrid descriptor whose owner bundle is not an age file (`protocol.md#2`); proof-of-work errors (hosted.md#2.3). |
 | GET | `/v1/vault` | owner, token | every scope | — | `VaultStatus` | 200. `tokens` only for the owner and `admin`; `owner_bundle` only for the owner. |
 | DELETE | `/v1/vault` | owner | owner only | — | `DeleteVaultResponse` | 200. Journaled; every token of the vault stops authenticating. |
 | GET | `/v1/vault/descriptors` | owner, token | every scope | — | `DescriptorList` | 200. The owner-signed chain after `after`, ascending. |
 | GET | `/v1/vault/children` | owner | owner only | — | `ChildrenBlob` | 200 with `ETag`; 404 `not_found` before the first write. |
 | PUT | `/v1/vault/children` | owner | owner only | `ChildrenBlob` | `PutSecretResponse` | 201 under `If-None-Match: *`, 200 under `If-Match`; 428, 412, 409 `version_mismatch` as for records; `bad_signature` unless the owner signed it. |
-| POST | `/v1/vault/rotations` | owner | owner only | `RotationRequest` | `RotationResponse` | 200. One atomic, journaled batch; 409 `conflict` when built from a stale generation or revision; `incomplete_rotation`, `not_age_ciphertext`, `bad_signature`, `key_mismatch`. |
-| POST | `/v1/tokens` | owner | owner only | `RegisterTokenRequest` | `RegisterTokenResponse` | 201. 409 `conflict` for a registered id; `ttl_too_long`, `token_quota_exceeded`, `stale_generation`, `bad_signature`; an allow-list only for `read`. |
+| POST | `/v1/vault/rotations` | owner | owner only | `RotationRequest` | `RotationResponse` | 200. One atomic, journaled batch; 409 `conflict` when built from a stale generation or revision; `incomplete_rotation`, `not_age_ciphertext`, `bad_signature`, `key_mismatch`. A batch to a hybrid generation is checked further (`protocol.md#8.1`): `key_mismatch` for a descriptor of a lower version than the current one, `invalid_request` for an owner bundle that is not an age file or a hybrid key record for a token with no hybrid key on file, `incomplete_rotation` for a surviving token without an owner-signed hybrid key or an age bundle or for a stored children record left out, 409 `version_mismatch` for a `children` record that is not the next version. |
+| POST | `/v1/tokens` | owner | owner only | `RegisterTokenRequest` | `RegisterTokenResponse` | 201. 409 `conflict` for a registered id; `ttl_too_long`, `token_quota_exceeded`, `stale_generation`, `bad_signature`; an allow-list only for `read`. `invalid_request` for `kem_pub` without `kem_record_sig` or the reverse, and, in a hybrid vault, for a token with no `kem_pub` or a bundle that is not an age file (`protocol.md#3`). |
 | GET | `/v1/tokens/self` | token | every scope | — | `TokenSelf` | 200. An owner signature gets 400 `invalid_request`. |
+| PUT | `/v1/tokens/self/kem` | token | every scope | `RegisterTokenKemRequest` | `TokenSelf` | 200, with `kem_registered` true. The token's hybrid key and its holder's proof (`keys.md#6.1`, `protocol.md#4.3`), kept for the owner to check. Once: 409 `conflict` when the owner has signed for a hybrid key of this token, or one is on record with a proof for the current generation; 409 `stale_generation` for a proof of another generation. An owner signature gets 400 `invalid_request`. |
 | POST | `/v1/tokens/report` | none | — (the token-auth signature is in the body) | `ReportTokenRequest` | `RevokeResponse` | 200. Journaled. Every failure is the uniform 401 (#3.2). |
 | DELETE | `/v1/tokens/{token_id}` | owner, token | `admin` | — | `RevokeResponse` | 200. Journaled; forward-only (`protocol.md#11`). |
 | GET | `/v1/audit` | owner, token | every scope | — | `AuditPage` | 200. The rows after `after`, and the vault's head. |
@@ -242,8 +243,8 @@ not know as #7.3 says.
 | `token_expired` | 401 | no | The token has expired; answered only after the holder proved possession. |
 | `forbidden` | 403 | no | The credential's scope or allow-list does not permit it, or the endpoint is owner-only (#3.3). |
 | `not_found` | 404 | no | No such endpoint, record, version or children record, or the latest version is a tombstone. |
-| `conflict` | 409 | refresh | The thing exists already (a vault, a token id, a record created twice), or a rotation was built from a stale generation or revision. |
-| `stale_generation` | 409 | refresh | A write or registration names a generation that is not the vault's current one. |
+| `conflict` | 409 | refresh | The thing exists already (a vault, a token id, a record created twice, a token's registered hybrid key), or a rotation was built from a stale generation or revision. |
+| `stale_generation` | 409 | refresh | A write, a registration or a hybrid key proof names a generation that is not the vault's current one. |
 | `challenge_reused` | 409 | refresh | The proof-of-work challenge was already spent. |
 | `version_mismatch` | 409 | refresh | The record's signed version is not the version the precondition creates. |
 | `version_rollback` | 409 | no | A client saw a newer version of a record than the server now shows. Reported by clients; no server emits it. |
@@ -253,14 +254,14 @@ not know as #7.3 says.
 | `config_too_large` | 413 | no | A config document above the per-config quota. |
 | `vault_id_mismatch` | 422 | no | A creation's vault id is not the hash of its owner signing key. |
 | `not_age_ciphertext` | 422 | no | A value is not age v1 ciphertext. |
-| `incomplete_rotation` | 422 | no | A rotation batch leaves out a retained version or a surviving token, or names a token not in the vault. |
+| `incomplete_rotation` | 422 | no | A rotation batch leaves out a retained version or a surviving token, or names a token not in the vault; or a batch to a hybrid generation leaves a surviving token without an owner-signed hybrid key or an age bundle, or leaves the stored children record behind. |
 | `ttl_too_long` | 422 | no | A token's lifetime is above its scope's maximum. |
 | `vault_quota_exceeded` | 422 | no | The vault's storage quota. |
 | `name_quota_exceeded` | 422 | no | The vault's secret-name quota. |
 | `token_quota_exceeded` | 422 | no | The vault's token quota. |
 | `config_quota_exceeded` | 422 | no | The vault's config-document quota. |
-| `bad_signature` | 422 | no | A descriptor, bundle, record or children signature does not verify. |
-| `key_mismatch` | 422 | no | A key does not match the vault's descriptor or pinned id, or a new descriptor does not follow the current one. |
+| `bad_signature` | 422 | no | A descriptor, bundle, token record, token hybrid key record, record or children signature does not verify. |
+| `key_mismatch` | 422 | no | A key does not match the vault's descriptor or pinned id, or a new descriptor does not follow the current one, or is of a lower version than the current one (a hybrid vault does not go back). |
 | `precondition_required` | 428 | no | A write without `If-Match` or `If-None-Match`. |
 | `rate_limited` | 429 | yes | A request budget is spent; `Retry-After` says when to try again (hosted.md#4). |
 | `internal` | 500 | yes | The server failed; the operator's log has the detail. |
@@ -283,7 +284,7 @@ MUST return the same document as a server with the same policy.
 | Field | Type | Meaning |
 |---|---|---|
 | `protocols` | array of strings | The protocol versions served: `["1"]`. |
-| `formats` | object | The version of each format this build implements: `descriptor` 1, `bundle` 1, `envelope` 1, `children` 1, `audit_row` 1 (the row format it writes), `request_signature` 1, `token_record` 1 (the server stores owner-signed token records and returns them with the token list, signatures.md#4.1). 0 or absent means not advertised. |
+| `formats` | object | The newest version of each format this build implements: `descriptor` 2, `bundle` 2, `envelope` 1, `children` 2, `audit_row` 1 (the row format it writes), `request_signature` 1, `token_record` 1 (the server stores owner-signed token records and returns them with the token list, signatures.md#4.1). 0 or absent means not advertised. A server that advertises `descriptor`, `bundle` and `children` all at 2 or more accepts hybrid generations (records.md#1.5), and still accepts version 1 of each; one that advertises less accepts classical generations only. |
 | `proof_of_work` | `{"difficulty": n}` or null | What vault creation needs; null when it needs no challenge (hosted.md#2). |
 | `idle_expiry_days` | number or null | Days without an authenticated request before a vault expires; null when no vault expires (hosted.md#3). |
 | `limits` | object | The per-vault quotas: `max_names`, `max_value_bytes`, `max_versions`, `max_vault_bytes` (secrets and configs together), `max_tokens`, `max_configs`, `max_config_bytes`, `max_config_versions`. |
@@ -302,11 +303,11 @@ A default server's document:
 ```json
 {
   "protocols": ["1"],
-  "formats": {"descriptor": 1, "bundle": 1, "envelope": 1, "children": 1, "audit_row": 1, "request_signature": 1,
+  "formats": {"descriptor": 2, "bundle": 2, "envelope": 1, "children": 2, "audit_row": 1, "request_signature": 1,
               "token_record": 1},
   "proof_of_work": null,
   "idle_expiry_days": null,
-  "limits": {"max_names": 200, "max_value_bytes": 16384, "max_versions": 20, "max_vault_bytes": 4194304,
+  "limits": {"max_names": 200, "max_value_bytes": 16384, "max_versions": 20, "max_vault_bytes": 16777216,
              "max_tokens": 128, "max_configs": 64, "max_config_bytes": 262144, "max_config_versions": 20},
   "features": ["token_report"]
 }
@@ -335,7 +336,14 @@ A client MUST ignore a feature name it does not know.
 - A client MUST keep ancestors alive and warn about expiry only when the
   server announces expiry, in `idle_expiry_days` or in `X-GV-Expires-At`.
 - A client MUST send a request field introduced after protocol version 1 only to a
-  server whose capabilities advertise it (#7.1).
+  server whose capabilities advertise it (#7.1). The hybrid key fields
+  (`kem_pub`, `kem_record_sig`, a rotation's `children`) and
+  `PUT /v1/tokens/self/kem` go only to a server that advertises the hybrid
+  formats.
+- A client MUST NOT create a vault on a server that does not advertise the
+  hybrid formats (`unsupported_by_client`, `protocol.md#2`), and rotates a
+  classical vault to a hybrid generation only on one that does
+  (`protocol.md#8.1`).
 
 <a id="7"></a>
 ## 7. Forward compatibility
@@ -418,8 +426,9 @@ module (`crates/galata-vault/src/error.rs`).
 ## 8. Bodies
 
 Field types: `VaultId` and `TokenId` are 32 lowercase hex characters;
-`NameHmac` and `Hash32` are 64. Public keys (`Key32`, 32 bytes), signatures
-(`Sig64`, 64 bytes) and opaque bytes (`B64`: ciphertext, sealed bundles,
+`NameHmac` and `Hash32` are 64. Public keys (`Key32`, 32 bytes), hybrid
+public keys (`KemPub`, 1216 bytes, 1622 characters, records.md#1.5),
+signatures (`Sig64`, 64 bytes) and opaque bytes (`B64`: ciphertext, sealed bundles,
 descriptor bytes) are unpadded base64url. Integers are JSON numbers; times are
 Unix seconds. A field shown as `T?` may be null or, where noted, absent.
 
@@ -429,8 +438,9 @@ no response body does, except the audit row (#7.2).
 <a id="8.1"></a>
 ### 8.1 Shared objects
 
-- `SignedDescriptor`: `{"descriptor": B64 (189 bytes, records.md#1), "sig": Sig64}`.
-- `SignedBundle`: `{"sealed": B64, "sig": Sig64}` (`records.md#2`).
+- `SignedDescriptor`: `{"descriptor": B64 (189 bytes, or 2557 for a hybrid generation, records.md#1), "sig": Sig64}`.
+- `SignedBundle`: `{"sealed": B64, "sig": Sig64}` (`records.md#2`); an age file in a hybrid generation.
+- `KemProof`: `{"generation": u32, "mac": Hash32}`: a token holder's proof for its hybrid key and the generation of the bundle that keyed it (`keys.md#6.1`).
 - `Actor`: `{"kind": "owner"}` or `{"kind": "token", "id": TokenId}`.
 - `Limits`: the eight quota fields of #6.1, each a number; a missing field
   takes its default.
@@ -444,11 +454,11 @@ no response body does, except the audit row (#7.2).
 - `CreateVaultRequest`: `{"challenge": string? (absent when none), "nonce": u64? (absent when none), "vault_id": VaultId, "owner_sign_pub": Key32, "owner_box_pub": Key32, "descriptor": SignedDescriptor, "owner_bundle": SignedBundle}`.
 - `CreateVaultResponse`: `{"vault_id": VaultId, "generation": u32, "expires_at": i64?}`.
 - `VaultStatus`: `{"vault_id", "generation": u32, "revision": u64, "owner_sign_pub": Key32, "owner_box_pub": Key32, "descriptor": SignedDescriptor, "config_count": u32, "created_at": i64, "last_active_at": i64, "expires_at": i64?, "bytes_used": u64, "limits": Limits, "tokens": [TokenSummary]?, "owner_bundle": SignedBundle?}`.
-- `TokenSummary`: `{"token_id": TokenId, "scope": string (tolerant, #7.3), "created_at": i64, "expires_at": i64, "box_pub": Key32, "allow_list": [NameHmac]?, "record_sig": Sig64? (the owner's token record, signatures.md#4.1; absent for a token registered without one)}`.
+- `TokenSummary`: `{"token_id": TokenId, "scope": string (tolerant, #7.3), "created_at": i64, "expires_at": i64, "box_pub": Key32, "allow_list": [NameHmac]?, "record_sig": Sig64? (the owner's token record, signatures.md#4.1; absent for a token registered without one), "kem_pub": KemPub? (the token's hybrid key, absent until one is registered), "kem_record_sig": Sig64? (the owner's record of that key, signatures.md#4.2; absent until the owner signs one), "kem_proof": KemProof? (the holder's proof, absent when the key came with the owner's record)}`. The three hybrid fields are absent, not null, when unset.
 - `DescriptorList`: `{"descriptors": [SignedDescriptor]}`.
-- `RotationRequest`: `{"from_generation": u32, "from_revision": u64, "descriptor": SignedDescriptor, "owner_bundle": SignedBundle, "secrets": [RotatedVersion], "configs": [RotatedVersion], "tokens": [ResealedBundle], "revoke": [TokenId]}`.
+- `RotationRequest`: `{"from_generation": u32, "from_revision": u64, "descriptor": SignedDescriptor, "owner_bundle": SignedBundle, "secrets": [RotatedVersion], "configs": [RotatedVersion], "tokens": [ResealedBundle], "revoke": [TokenId], "children": ChildrenBlob? (absent when none: the children record resealed for a hybrid generation, applied with the batch, protocol.md#8.1)}`.
 - `RotatedVersion`: `{"old_name_hmac": NameHmac, "version": u64, "name_hmac": NameHmac, "name_ct": B64, "value_ct": B64? (null for a tombstone), "written_at": i64, "sig": Sig64}`.
-- `ResealedBundle`: `{"token_id": TokenId, "bundle": SignedBundle, "record_sig": Sig64? (a token record the owner signs in this rotation for a token that had none, protocol.md#8)}`.
+- `ResealedBundle`: `{"token_id": TokenId, "bundle": SignedBundle, "record_sig": Sig64? (a token record the owner signs in this rotation for a token that had none, protocol.md#8), "kem_record_sig": Sig64? (absent when none: a hybrid key record the owner signs in this rotation for a key its holder proved, protocol.md#8.1)}`.
 - `RotationResponse`: `{"generation": u32}`.
 - `DeleteVaultResponse`: `{"vault_id": VaultId}`.
 - `ChildrenBlob`: `{"version": u64, "ct": B64, "sig": Sig64}` (`records.md#5`); both the request and the response of the children endpoints.
@@ -456,9 +466,10 @@ no response body does, except the audit row (#7.2).
 <a id="8.3"></a>
 ### 8.3 Tokens
 
-- `RegisterTokenRequest`: `{"token_id": TokenId, "auth_pub": Key32, "box_pub": Key32, "scope": string (strict: a scope the server does not know is refused), "ttl_secs": u64 (0: the scope's default), "allow_list": [NameHmac]?, "generation": u32, "bundle": SignedBundle, "record_sig": Sig64? (signatures.md#4.1; absent only from a client that predates it)}`.
+- `RegisterTokenRequest`: `{"token_id": TokenId, "auth_pub": Key32, "box_pub": Key32, "scope": string (strict: a scope the server does not know is refused), "ttl_secs": u64 (0: the scope's default), "allow_list": [NameHmac]?, "generation": u32, "bundle": SignedBundle, "record_sig": Sig64? (signatures.md#4.1; absent only from a client that predates it), "kem_pub": KemPub? and "kem_record_sig": Sig64? (the token's hybrid key and the owner's record of it, signatures.md#4.2; both or neither, absent when not sent; required in a hybrid vault)}`.
 - `RegisterTokenResponse`: `{"token_id": TokenId, "expires_at": i64}`.
-- `TokenSelf`: `{"token_id": TokenId, "vault_id": VaultId, "scope": string (tolerant), "expires_at": i64, "allow_list": [NameHmac]?, "owner_sign_pub": Key32, "descriptor": SignedDescriptor, "bundle": SignedBundle}`.
+- `TokenSelf`: `{"token_id": TokenId, "vault_id": VaultId, "scope": string (tolerant), "expires_at": i64, "allow_list": [NameHmac]?, "owner_sign_pub": Key32, "descriptor": SignedDescriptor, "bundle": SignedBundle, "kem_registered": bool (whether the owner can already seal a hybrid bundle to this token: it has an owner-signed hybrid key, or one with a proof for the current generation; a missing field reads as false)}`.
+- `RegisterTokenKemRequest`: `{"kem_pub": KemPub, "proof": KemProof}` (`protocol.md#4.3`).
 - `ReportTokenRequest`: `{"token_id": TokenId, "ts": i64, "sig": Sig64}` (`signatures.md#7`).
 - `RevokeResponse`: `{"revoked": [TokenId]}`.
 

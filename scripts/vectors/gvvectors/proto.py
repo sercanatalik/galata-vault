@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 
-from . import blake3
+from . import blake3, mlkem
 from .prims import (
     b64url, derive, ed_pub, ed_sign, frame, hmac_sha256, i64, sha256, u8, u16, u32, u64,
     x_pub, checked,
@@ -28,11 +28,13 @@ KIND_CHILD = 7
 SCOPE_KIND = {"meta": "names", "append": "append", "config": "config",
               "config-write": "config-write", "read": "read", "admin": "full"}
 BUNDLE_VERSION = 1
+BUNDLE_VERSION_HYBRID = 2
 
 RECORD_KIND = {"secret": 1, "config": 2}
 CONFIG_FORMATS = {"toml": 1, "json": 2, "yaml": 3, "text": 4}
 ENVELOPE_VERSION = 1
 DESCRIPTOR_VERSION = 1
+DESCRIPTOR_VERSION_HYBRID = 2
 
 AUDIT_CONTEXT = "galata-vault v1 audit row"
 AUDIT_ACTIONS = {
@@ -67,6 +69,12 @@ class Owner:
         self.sign_pub = ed_pub(self.sign_seed)
         self.box_pub = x_pub(self.box_secret)
         self.vault_id = vault_id_of(self.sign_pub)
+        # The hybrid key: a seed, expanded as X-Wing expands it (keys.md).
+        self.kem_seed = derive(node, "gv/v1/owner-kem")
+
+    @property
+    def kem_pub(self) -> bytes:
+        return mlkem.xwing_pub(self.kem_seed)
 
     def sign(self, message: bytes) -> bytes:
         return ed_sign(self.sign_seed, message)
@@ -80,6 +88,11 @@ class Token:
         self.auth_pub = ed_pub(self.auth_seed)
         self.box_pub = x_pub(self.box_secret)
         self.string = checked("gvt1_", token_id + vault_id + secret)
+        self.kem_seed = derive(secret, "gv/v1/token-kem", token_id)
+
+    @property
+    def kem_pub(self) -> bytes:
+        return mlkem.xwing_pub(self.kem_seed)
 
     def sign(self, message: bytes) -> bytes:
         return ed_sign(self.auth_seed, message)
@@ -117,10 +130,11 @@ class Generation:
             "secret_writer": self.secret_writer, "config_writer": self.config_writer,
         }
 
-    def publics(self) -> dict[str, str]:
+    def publics(self, hybrid: bool = False) -> dict[str, str]:
+        pub = mlkem.xwing_pub if hybrid else x_pub
         return {
-            "vault_pub": x_pub(self.vault_sk).hex(),
-            "config_pub": x_pub(self.config_sk).hex(),
+            "vault_pub": pub(self.vault_sk).hex(),
+            "config_pub": pub(self.config_sk).hex(),
             "secret_writer_pub": ed_pub(self.secret_writer).hex(),
             "config_writer_pub": ed_pub(self.config_writer).hex(),
         }
@@ -152,6 +166,22 @@ def bundle_input(vault_id: bytes, token_id: bytes, scope_code: int, generation: 
 
 def token_record_input(vault_id: bytes, token_id: bytes, scope_code: int, box_pub: bytes) -> bytes:
     return frame("gv/v1/token", vault_id, token_id, bytes([scope_code]), box_pub)
+
+
+def token_kem_record_input(vault_id: bytes, token_id: bytes, scope_code: int, kem_pub: bytes) -> bytes:
+    return frame("gv/v1/token-kem-record", vault_id, token_id, bytes([scope_code]), sha256(kem_pub))
+
+
+def kem_proof_message(vault_id: bytes, token_id: bytes, generation: int, kem_pub: bytes) -> bytes:
+    return vault_id + token_id + u32(generation) + sha256(kem_pub)
+
+
+def kem_proof(body_keys: list[bytes], vault_id: bytes, token_id: bytes, generation: int,
+              kem_pub: bytes) -> bytes:
+    """A holder's proof for its hybrid key: an HMAC under a key derived from
+    the keys its bundle holds (keys.md)."""
+    key = derive(sha256(b"".join(body_keys)), "gv/v1/token-kem-proof", token_id)
+    return hmac_sha256(key, kem_proof_message(vault_id, token_id, generation, kem_pub))
 
 
 def envelope(kind: str, vault_id: bytes, generation: int, version: int, written_at: int,

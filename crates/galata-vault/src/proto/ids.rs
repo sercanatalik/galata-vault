@@ -144,6 +144,91 @@ impl<'de> Deserialize<'de> for Key32 {
     }
 }
 
+/// A hybrid ML-KEM-768 + X25519 public key, as age's `mlkem768x25519`
+/// recipient holds it: the 1184-byte ML-KEM-768 encapsulation key, then the
+/// 32-byte X25519 key. Unpadded base64url on the wire.
+///
+/// Only the length is checked here. A client checks the key itself when it
+/// builds the recipient it encrypts to; a server stores it and can do
+/// nothing else with it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct KemPub(Box<[u8; KemPub::LEN]>);
+
+impl KemPub {
+    pub const LEN: usize = 1184 + 32;
+
+    /// `None` unless `bytes` is exactly [`KemPub::LEN`] long.
+    pub fn from_slice(bytes: &[u8]) -> Option<KemPub> {
+        let arr: [u8; KemPub::LEN] = bytes.try_into().ok()?;
+        Some(KemPub(Box::new(arr)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; KemPub::LEN] {
+        &self.0
+    }
+
+    /// SHA-256 of the key: what a signature or proof over it binds.
+    pub fn hash(&self) -> Hash32 {
+        Hash32::sha256(self.0.as_slice())
+    }
+}
+
+impl fmt::Debug for KemPub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KemPub(sha256 {})", self.hash())
+    }
+}
+
+impl Serialize for KemPub {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&URL_SAFE_NO_PAD.encode(self.0.as_slice()))
+    }
+}
+
+impl<'de> Deserialize<'de> for KemPub {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(s.as_bytes())
+            .map_err(|_| serde::de::Error::custom(FormatError::Base64))?;
+        KemPub::from_slice(&bytes)
+            .ok_or_else(|| serde::de::Error::custom("a hybrid public key is 1216 bytes"))
+    }
+}
+
+/// The public key a generation's values are encrypted to: X25519 in a
+/// classical generation, hybrid in a hybrid one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum EncKey {
+    X25519(Key32),
+    Hybrid(KemPub),
+}
+
+impl EncKey {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            EncKey::X25519(k) => &k.0,
+            EncKey::Hybrid(k) => k.as_bytes(),
+        }
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        matches!(self, EncKey::Hybrid(_))
+    }
+}
+
+impl From<Key32> for EncKey {
+    fn from(k: Key32) -> EncKey {
+        EncKey::X25519(k)
+    }
+}
+
+impl From<KemPub> for EncKey {
+    fn from(k: KemPub) -> EncKey {
+        EncKey::Hybrid(k)
+    }
+}
+
 /// An Ed25519 signature, as unpadded base64url.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sig64(pub [u8; 64]);

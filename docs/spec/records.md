@@ -13,15 +13,23 @@ its own errors onto them.
 <a id="1"></a>
 ## 1. Generation descriptor
 
-Every vault generation has five keys: `vault_sk` and `config_sk` (X25519),
-`name_key` (32 bytes), and `secret_writer` and `config_writer` (Ed25519
-seeds) (keys.md#7). The descriptor is the owner's signed statement of their
-public halves. Vectors: `testdata/vectors/v1/descriptors.json`.
+Every vault generation has five keys: `vault_sk` and `config_sk` (both
+X25519 in a classical generation, both hybrid in a hybrid one), `name_key`
+(32 bytes), and `secret_writer` and `config_writer` (Ed25519 seeds)
+(keys.md#7). The descriptor is the owner's signed statement of their public
+halves, and its version says which kind of generation it is. Vectors:
+`testdata/vectors/v1/descriptors.json`.
 
 <a id="1.1"></a>
 ### 1.1 Encoding
 
-A descriptor is exactly 189 bytes:
+A descriptor has one of two versions. The version is the generation's kind:
+version 1 is a classical generation, whose two encryption keys are X25519;
+version 2 is a hybrid generation, whose two encryption keys are ML-KEM-768
+with X25519 (§1.5). A generation is one kind as a whole: both keys are of
+the kind the version names.
+
+A version 1 descriptor is exactly 189 bytes:
 
 | Offset | Length | Field | Meaning |
 |---|---|---|---|
@@ -32,29 +40,45 @@ A descriptor is exactly 189 bytes:
 | 53 | 32 | `config_pub` | X25519; configs are encrypted to it |
 | 85 | 32 | `secret_writer_pub` | Ed25519; verifies secret records |
 | 117 | 32 | `config_writer_pub` | Ed25519; verifies config records |
-| 149 | 32 | `prev_hash` | SHA-256 of the previous generation's 189 bytes |
+| 149 | 32 | `prev_hash` | SHA-256 of the previous generation's descriptor |
 | 181 | 8 | `created_at` | `i64`, Unix seconds |
 
-On the wire a descriptor travels as `{"descriptor": b64url(189 bytes),
-"sig": b64url(64 bytes)}`.
+A version 2 descriptor is exactly 2557 bytes, the same fields with the two
+encryption keys 1216 bytes each:
+
+| Offset | Length | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | `v` | the descriptor version, 2 |
+| 1 | 16 | `vault_id` | the vault (keys.md#5) |
+| 17 | 4 | `generation` | `u32`, 1 for a new vault |
+| 21 | 1216 | `vault_pub` | hybrid (§1.5); secrets are encrypted to it |
+| 1237 | 1216 | `config_pub` | hybrid (§1.5); configs are encrypted to it |
+| 2453 | 32 | `secret_writer_pub` | Ed25519; verifies secret records |
+| 2485 | 32 | `config_writer_pub` | Ed25519; verifies config records |
+| 2517 | 32 | `prev_hash` | SHA-256 of the previous generation's descriptor |
+| 2549 | 8 | `created_at` | `i64`, Unix seconds |
+
+On the wire a descriptor travels as `{"descriptor": b64url(189 or 2557
+bytes), "sig": b64url(64 bytes)}`.
 
 A reader MUST check the version byte before the length: a descriptor whose
-first byte is not 1 is refused as `unknown_version` whatever its length, and
-a descriptor of version 1 that is not 189 bytes long is refused as
-`bad_length`.
+first byte is neither 1 nor 2 is refused as `unknown_version` whatever its
+length, and a descriptor of a known version that is not exactly that
+version's length is refused as `bad_length`.
 
 <a id="1.2"></a>
 ### 1.2 Signature
 
 The owner signing key (keys.md#5) signs
-`frame("gv/v1/descriptor", descriptor)`, the 189 bytes prefixed by the label
-and `0x00` (signatures.md#3). No other key's signature is valid.
+`frame("gv/v1/descriptor", descriptor)`, the descriptor's bytes (189 or
+2557) prefixed by the label and `0x00` (signatures.md#3). No other key's
+signature is valid.
 
 <a id="1.3"></a>
 ### 1.3 Chain
 
-`prev_hash` is SHA-256 of the previous generation's 189 bytes, and 32 zero
-bytes at generation 1. A descriptor `next` follows `prev` exactly when all
+`prev_hash` is SHA-256 of the previous generation's descriptor bytes,
+whatever its version, and 32 zero bytes at generation 1. A descriptor `next` follows `prev` exactly when all
 three hold, checked in this order:
 1. both name the same vault (else `vault_mismatch`);
 2. `next.generation` is `prev.generation + 1` (else `generation_mismatch`);
@@ -65,6 +89,14 @@ current one, and a vault creation whose descriptor is not generation 1 with a
 zero `prev_hash` (protocol.md#2, protocol.md#8). Two different descriptors
 can both follow the same predecessor: a fork is caught by client pins
 (protocol.md#12), not by the chain.
+
+The chain crosses versions in one direction only. A version 2 descriptor
+MAY follow a version 1 descriptor: that rotation is how a vault becomes
+hybrid (protocol.md#8.1). A descriptor of a lower version than its
+predecessor's follows it by the three rules above and is refused all the
+same: a server MUST refuse the rotation (`key_mismatch`), and a client that
+verified the higher version MUST refuse the descriptor (`key_mismatch`,
+protocol.md#12). A hybrid vault does not go back.
 
 <a id="1.4"></a>
 ### 1.4 Verification from a pinned vault id
@@ -82,21 +114,57 @@ Only then MAY the client encrypt to `vault_pub` or `config_pub`, or accept a
 record signed by a writer key the descriptor names. A client that already
 verified a generation also applies its pins (protocol.md#12).
 
+<a id="1.5"></a>
+### 1.5 Hybrid keys
+
+A hybrid key is a key of age's `mlkem768x25519` recipient type
+(<https://age-encryption.org/v1>): ML-KEM-768 (FIPS 203) combined with
+X25519, so that what is encrypted to it stays private unless both are
+broken.
+
+- The **secret** is a 32-byte seed, which age expands into the ML-KEM-768
+  and X25519 key pairs. Bundles, token strings and node keys therefore carry
+  it in the same 32 bytes as an X25519 secret.
+- The **public key** is 1216 bytes: the bytes age encodes in the
+  recipient's Bech32 string. On the wire it is unpadded base64url, 1622
+  characters (`KemPub`, http-api.md#8).
+- age's Bech32 forms use HRP `age1pq` for the public key and
+  `AGE-SECRET-KEY-PQ-` (upper case) for the seed. The public string is longer
+  than Bech32's own length limit; the checksum is computed as usual, without
+  the limit, as age does.
+- A reader MUST refuse a public key age refuses: a malformed ML-KEM-768
+  encapsulation key, or an X25519 part of low order.
+- **Sealing to a hybrid key** means an age v1 file in the binary format with
+  exactly one `mlkem768x25519` recipient. Secret values, config documents,
+  bundles, child keys and the children record of a hybrid generation are all
+  sealed this way.
+
+The 1216 bytes are the 1184-byte ML-KEM-768 encapsulation key followed by
+the 32-byte X25519 public key. Vectors: the `kem_pub` cases of
+`testdata/vectors/v1/keys.json`.
+
 <a id="2"></a>
 ## 2. Bundles
 
-A bundle carries the keys one holder may use, sealed to that holder's X25519
-key and signed by the owner. Vectors: `testdata/vectors/v1/bundles.json`
-(open direction: sealed boxes are randomised).
+A bundle carries the keys one holder may use, sealed to that holder's key
+and signed by the owner. In a classical generation it is sealed to the
+holder's X25519 box key; in a hybrid generation, to the holder's hybrid key
+(§2.3). Vectors: `testdata/vectors/v1/bundles.json` (open direction: sealed
+boxes are randomised).
 
 <a id="2.1"></a>
 ### 2.1 Plaintext
 
 ```
-plaintext = version(1) = 2 ‖ kind(1) ‖ vault_id(16) ‖ token_id(16) ‖ generation(u32) ‖ body
+plaintext = version(1) ‖ kind(1) ‖ vault_id(16) ‖ token_id(16) ‖ generation(u32) ‖ body
 ```
 
-The header is 38 bytes. The owner's own bundle uses a token id of 16 zero
+The header is 38 bytes. `version` is 1 in a bundle sealed to an X25519 key
+and 2 in a bundle sealed to a hybrid key; the two layouts are otherwise the
+same, a hybrid `vault_sk` or `config_sk` being a 32-byte seed (§1.5). The
+version a holder expects is the one that goes with the key it opens the seal
+with, which the generation's descriptor decides: a plaintext of the other
+version is refused (`unknown_version`). The owner's own bundle uses a token id of 16 zero
 bytes. The body is the kind's keys, 32 bytes each, in the order §2.2 lists
 them.
 
@@ -125,12 +193,25 @@ code 0 and the zero token id.
 <a id="2.3"></a>
 ### 2.3 Sealing
 
-A bundle is sealed with libsodium's `crypto_box_seal`: a fresh ephemeral
-X25519 key pair `(esk, epk)`, the nonce `BLAKE2b-24(epk ‖ recipient_pk)`, and
-`crypto_box` (X25519, XSalsa20-Poly1305), sent as `epk ‖ box`. The seal adds
-48 bytes. A token's bundle is sealed to its `token_box` public key
-(keys.md#6); the owner's bundle and child keys to the owner box public key
-(keys.md#5).
+**Classical (plaintext version 1).** A bundle is sealed with libsodium's
+`crypto_box_seal`: a fresh ephemeral X25519 key pair `(esk, epk)`, the nonce
+`BLAKE2b-24(epk ‖ recipient_pk)`, and `crypto_box` (X25519,
+XSalsa20-Poly1305), sent as `epk ‖ box`. The seal adds 48 bytes. A token's
+bundle is sealed to its `token_box` public key (keys.md#6); the owner's
+bundle and child keys to the owner box public key (keys.md#5).
+
+**Hybrid (plaintext version 2).** A bundle is sealed to a hybrid key (§1.5):
+an age v1 file, binary, with one `mlkem768x25519` recipient. A token's
+bundle is sealed to its `token_kem` public key (keys.md#6); the owner's
+bundle and child keys to the owner's `owner_kem` public key (keys.md#5). The
+sealed bundle begins with `age-encryption.org/v1\n`, and a server refuses a
+hybrid generation's bundle that does not (protocol.md#2, #3, #8.1). The
+seal adds under 2048 bytes.
+
+In a hybrid generation every bundle is hybrid: the owner's, and every
+token's. A holder MUST open a bundle only with the key of the generation's
+kind, so a bundle sealed the classical way does not open in a hybrid
+generation, whoever signed it.
 
 <a id="2.4"></a>
 ### 2.4 Owner signature
@@ -155,9 +236,12 @@ failure:
    string (`key_mismatch`);
 2. the owner's signature (§2.4) MUST verify for this vault, this token id,
    the token's scope code and the expected generation (`bad_signature`);
-3. the seal MUST open with the token's box key (`decrypt_failed`);
-4. the version byte MUST be 1 (`unknown_version`), checked before the header
-   length; the plaintext MUST hold a whole header (`truncated`);
+3. the seal MUST open with the token's key of the generation's kind: its
+   box key in a classical generation, its hybrid key in a hybrid one
+   (`decrypt_failed`);
+4. the version byte MUST be the one that goes with that key, 1 or 2 (§2.1)
+   (`unknown_version`), checked before the header length; the plaintext MUST
+   hold a whole header (`truncated`);
 5. a child key (kind 7) is not a token or owner bundle (`kind_mismatch`);
 6. the plaintext MUST name the same vault id, token id and generation
    (`vault_mismatch`, `token_mismatch`, `generation_mismatch`);
@@ -167,8 +251,8 @@ failure:
 9. every key it holds MUST have the public half the descriptor names
    (`descriptor_mismatch`).
 
-The owner opens its own bundle the same way, with its own box key, the zero
-token id and scope code 0, and MUST refuse any kind other than `full`
+The owner opens its own bundle the same way, with its own box key or hybrid
+key, the zero token id and scope code 0, and MUST refuse any kind other than `full`
 (`kind_mismatch`). A bundle whose keys have not passed step 9 MUST NOT be
 used to encrypt, decrypt, sign or verify.
 
@@ -176,16 +260,18 @@ used to encrypt, decrypt, sign or verify.
 ### 2.6 Child keys
 
 When a rekey re-roots a child (protocol.md#9), its random node key is sealed
-(§2.3) to the parent's owner box key as a kind 7 plaintext naming the
-parent's vault id, the zero token id and generation 0, with the 32-byte node
-key as its body. It is not signed on its own: it travels as `key_ct` inside
+(§2.3) to the parent's owner key as a kind 7 plaintext naming the parent's
+vault id, the zero token id and generation 0, with the 32-byte node key as
+its body. The seal is of the kind the children record that carries it is
+(§5): the owner box key and plaintext version 1 in a version 1 record, the
+owner hybrid key and plaintext version 2 in a version 2 record. It is not signed on its own: it travels as `key_ct` inside
 the owner-signed children record (§5). The parent's owner opens it with the
 checks of §2.5 steps 3 to 7: the parent's vault id, the zero token id,
 generation 0, kind 7 (any other kind is `kind_mismatch`), a 32-byte body
 (`bad_length`).
 
 <a id="3"></a>
-## 3. Record envelope v3
+## 3. Record envelope
 
 Secret values and config documents are an envelope, encrypted with age.
 Vectors: `testdata/vectors/v1/envelopes.json` (encoding both ways; age
@@ -195,15 +281,15 @@ ciphertexts in the open direction).
 ### 3.1 Plaintext
 
 ```
-secret = 3 ‖ kind(1) = 1 ‖ vault_id(16) ‖ generation(u32) ‖ version(u64)
+secret = 1 ‖ kind(1) = 1 ‖ vault_id(16) ‖ generation(u32) ‖ version(u64)
          ‖ written_at(i64) ‖ name_len(u16) ‖ name ‖ value
-config = 3 ‖ kind(1) = 2 ‖ format(1) ‖ vault_id(16) ‖ generation(u32) ‖ version(u64)
+config = 1 ‖ kind(1) = 2 ‖ format(1) ‖ vault_id(16) ‖ generation(u32) ‖ version(u64)
          ‖ written_at(i64) ‖ name_len(u16) ‖ name ‖ body
 ```
 
 | Field | Length | Meaning |
 |---|---|---|
-| version | 1 | 1 |
+| version | 1 | the envelope version, 1, in classical and hybrid generations alike |
 | kind | 1 | 1 secret, 2 config |
 | format | 1 | configs only: 1 `toml`, 2 `json`, 3 `yaml`, 4 `text` |
 | vault_id | 16 | the vault |
@@ -225,24 +311,37 @@ its UTF-8 (`bad_encoding`). A missing byte anywhere before the body is
 ### 3.2 Encryption
 
 The envelope is encrypted with age v1 (<https://age-encryption.org/v1>) in
-the binary format (not armored), to exactly one X25519 recipient: the
-descriptor's `vault_pub` for a secret, `config_pub` for a config. The raw
-32-byte X25519 keys are age's keys: an implementation that needs age's
-Bech32 forms encodes the public key with HRP `age` and the secret key with
-HRP `AGE-SECRET-KEY-` (upper case). A writer MUST encrypt only to a key a
-verified descriptor names (§1.4). The server refuses a value that does not
-begin with `age-encryption.org/v1\n` (`not_age_ciphertext`, http-api.md#5)
-and can do nothing else with it.
+the binary format (not armored), to exactly one recipient: the descriptor's
+`vault_pub` for a secret, `config_pub` for a config.
+
+- In a **classical** generation the recipient is X25519. The raw 32-byte
+  X25519 keys are age's keys: an implementation that needs age's Bech32
+  forms encodes the public key with HRP `age` and the secret key with HRP
+  `AGE-SECRET-KEY-` (upper case).
+- In a **hybrid** generation the recipient is `mlkem768x25519` (§1.5), and
+  the file carries that one stanza and no other.
+
+A writer MUST encrypt only to a key a verified descriptor names (§1.4). The
+server refuses a value that does not begin with `age-encryption.org/v1\n`
+(`not_age_ciphertext`, http-api.md#5) and can do nothing else with it: it
+cannot tell which recipient a file is for, so the rule that a hybrid
+generation holds only hybrid files is the reader's to enforce (§3.3).
 
 <a id="3.3"></a>
 ### 3.3 Opening and bindings
 
 A reader opens a value in this order:
 1. it MUST begin with the age v1 header line (`unknown_version`);
-2. it MUST decrypt with the generation's `vault_sk` or `config_sk`
-   (`decrypt_failed`);
-3. the plaintext MUST decode (§3.1);
-4. then each binding MUST equal what the record signature binds and the
+2. in a hybrid generation, its header MUST NOT carry an X25519 recipient
+   stanza: a header line beginning `-> X25519 ` before the `---` line is
+   refused (`decrypt_failed`), whether or not the hybrid stanza beside it
+   would open. A file whose key is also wrapped for an X25519 recipient is
+   readable by whoever holds, or later breaks, that key;
+3. it MUST decrypt with the generation's `vault_sk` or `config_sk`
+   (`decrypt_failed`), as the identity of the generation's kind and no
+   other;
+4. the plaintext MUST decode (§3.1);
+5. then each binding MUST equal what the record signature binds and the
    server reported, in this order: the kind (`kind_mismatch`), the vault id
    (`vault_mismatch`), the generation (`generation_mismatch`), the version
    (`version_mismatch`), the write time (`written_at_mismatch`) and the name
@@ -296,7 +395,9 @@ that disagrees with the presence of a value as an integrity failure. Vectors:
 
 A node's children record says how to reach each child's key. It is
 owner-only: sealed to the owner, signed by the owner, and served at its own
-endpoint (`GET` and `PUT /v1/vault/children`, http-api.md#2). Vectors:
+endpoint (`GET` and `PUT /v1/vault/children`, http-api.md#2). It is of the
+kind its vault's current generation is: version 1 in a classical vault,
+version 2 in a hybrid one. Vectors:
 `testdata/vectors/v1/children.json`.
 
 <a id="5.1"></a>
@@ -305,25 +406,30 @@ endpoint (`GET` and `PUT /v1/vault/children`, http-api.md#2). Vectors:
 The plaintext is compact JSON with fields in this order:
 
 ```json
-{"v":2,"children":[{"seg":"dev","created_at":1757500100,"mode":{"kind":"derived"}},
+{"v":1,"children":[{"seg":"dev","created_at":1757500100,"mode":{"kind":"derived"}},
                    {"seg":"eu","created_at":1757500300,"mode":{"kind":"sealed","key_ct":"<b64url>"}}]}
 ```
 
-- `v` is the record version, 2. A reader MUST refuse any other
-  (`unknown_version`).
+- `v` is the record version: 1, or 2 for the hybrid record, which has the
+  same fields and differs only in how it and every `key_ct` in it are sealed
+  (§5.2). A reader MUST refuse any other value (`unknown_version`), and MUST
+  refuse a record whose version is not the one its vault's generation calls
+  for (`unknown_version`): a version 1 record in a hybrid vault, or a
+  version 2 record in a classical one.
 - `children` is sorted by segment (formats.md#3); the canonical form a
   writer produces is compact, fields in the order above. A reader MUST
   accept any order and MUST refuse a segment listed twice, an invalid
   segment, an unknown field or an unknown mode (`bad_encoding`).
 - `mode` is `{"kind":"derived"}` (the child key is derived from this node's
   key, keys.md#4) or `{"kind":"sealed","key_ct":<b64url>}`, where `key_ct` is
-  a kind 7 box (§2.6).
+  a sealed kind 7 plaintext (§2.6), sealed as the record itself is.
 
 <a id="5.2"></a>
 ### 5.2 Sealing and signature
 
-The plaintext is sealed (§2.3) to the node's owner box public key. It is
-stored and served as `{"version": u64, "ct": b64url, "sig": b64url}`, where
+A version 1 plaintext is sealed (§2.3, classical) to the node's owner box
+public key; a version 2 plaintext is sealed (§2.3, hybrid) to the node's
+`owner_kem` public key (keys.md#5). It is stored and served as `{"version": u64, "ct": b64url, "sig": b64url}`, where
 `sig` is the owner's signature over:
 
 ```
@@ -336,15 +442,27 @@ children write that is not owner-signed for the version it creates, and
 MUST refuse any children read or write by a token (`forbidden`). Conformance:
 "the children record is owner-only" (README.md#6).
 
+When a rotation makes a vault hybrid, its children record moves with it, in
+the same batch: the owner opens the version 1 record, opens every sealed
+child key and seals it again to the owner hybrid key, and sends the record
+as version 2 of the format, signed for the stored `version + 1`, in the
+rotation's `children` field (protocol.md#8.1). The server cannot open the
+record, so it cannot check which kind it holds; a rotation to a hybrid
+generation that leaves a stored record behind is refused
+(`incomplete_rotation`).
+
 <a id="5.3"></a>
 ### 5.3 Opening
 
 The owner opens the record in this order: the signature MUST verify for this
-vault and the served version (`bad_signature`); the box MUST open with the
-owner box key (`decrypt_failed`); the plaintext MUST parse (§5.1). Rediscovery
+vault and the served version (`bad_signature`); the seal MUST open with the
+owner's key of the vault's kind, the box key or the hybrid key
+(`decrypt_failed`); the plaintext MUST parse and be of that kind's version
+(§5.1). Rediscovery
 and path resolution MUST refuse a record that fails any of these
 (protocol.md#10). No token holds the owner box key or the owner signing key,
-so no token can read or forge the record.
+so no token can read or forge the record: no token holds the owner's
+hybrid key either.
 
 <a id="6"></a>
 ## 6. Kits
@@ -355,7 +473,7 @@ that subtree). It is TOML with exactly these keys:
 
 | Key | Value |
 |---|---|
-| `v` | the kit version, 2 |
+| `v` | the kit version, 1 |
 | `kind` | `"recovery"` or `"delegation"` |
 | `path` | the node's path (formats.md#3); a project name for a recovery kit |
 | `server` | the pinned server URL: `https://…`, or `http://` to a loopback address |

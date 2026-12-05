@@ -295,7 +295,7 @@
       <div class="stores">
         <div class="lab">It stores</div>
         <ul>
-          <li>Ciphertext, in age v1 envelopes</li>
+          <li>Ciphertext, in age v1 envelopes, encrypted to ML-KEM-768 with X25519</li>
           <li>Signed records and owner-signed descriptors and bundles</li>
           <li>HMAC name indexes, with encrypted names</li>
           <li>Public keys and an audit hash chain</li>
@@ -311,6 +311,19 @@
         </ul>
       </div>
     </div>
+  </section>
+
+  <section class="block flow">
+    <div>
+      <h2>Hybrid post-quantum encryption</h2>
+      <p>Values, config documents and key bundles are encrypted to ML-KEM-768 combined with X25519, so a copy of the ciphertext taken today does not open when X25519 is broken. New vaults are hybrid from the start, and one rotation upgrades an older vault for good.</p>
+      <p>Signatures are still Ed25519, the connection is whatever your deployment negotiates, and a rotation cannot reach ciphertext that was copied before it.</p>
+      <a class="more" href="docs/docs/guide.html#upgrading-a-vault-to-hybrid-post-quantum-encryption">Read how to upgrade a vault</a>
+    </div>
+<pre class="shell"><span class="p">$ </span>gv status --env acme/prod
+<span class="p">$ </span>gv token ls --env acme/prod
+<span class="p">$ </span>gv rotate --env acme/prod
+<span class="p">$ </span>gv rotate --revoke-not-ready --env acme/prod</pre>
   </section>
 
   <section class="block flow">

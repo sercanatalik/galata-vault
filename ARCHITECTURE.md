@@ -29,10 +29,15 @@ Client side, bottom to top:
   at `src/api.rs` and `src/frame.rs`.
 - **`keys`**: key material that is not a secret value. The key
   tree, owner, token and writer keys, owner-signed bundles (sealed boxes),
-  the name key and the children record. Cannot decrypt a value. Depends on
+  the name key, the children record, and the hybrid (ML-KEM-768 with
+  X25519) keys a vault and its tokens are encrypted to, with the proof that
+  binds a token's hybrid key to its bundle (`src/kem.rs`). Cannot decrypt a
+  value. Depends on
   `proto`. Start at the diagram in `src/lib.rs`, then `src/bundle.rs`.
 - **`seal`**: the only crate that can read a secret value. age v1
-  envelopes, signed records, and the rotation batch. Depends on `proto` and
+  envelopes (to the vault's hybrid key, or its X25519 key in a vault not yet
+  upgraded), signed records, and the rotation batch, which is also what
+  takes a vault to hybrid. Depends on `proto` and
   `keys`. Start at `src/envelope.rs` and `src/record.rs`.
 - **`client`**: the client transport. The `Transport` seam, the
   typed `Api` that builds and signs every canonical request, and the HTTP

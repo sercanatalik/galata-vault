@@ -145,6 +145,24 @@ caller stores what it is handed. A path that is not in the known tree is
 refused before any request, with the closest known path as data
 (`Error::UnknownPath { suggestion, .. }`).
 
+### Hybrid post-quantum vaults
+
+A vault made by this release is encrypted to ML-KEM-768 combined with
+X25519, and `Vault::is_hybrid` says which kind a vault is. A vault made by
+an older release becomes hybrid at a rotation, once every surviving token
+has registered a hybrid key. A token does that by itself the first time it
+is opened with this release.
+
+`Environment::rotate` stops and names the tokens that have not.
+`Environment::rotate_plan(unsigned, not_ready)` takes the decision as an
+argument: `NotReady::Refuse` stops, `NotReady::Revoke` revokes those tokens
+in the rotation, and `NotReady::Stay` rotates without upgrading. The
+`Rotated` outcome reports `upgraded`, `hybrid` and the tokens `left_behind`.
+
+A hybrid vault does not rotate back, and releases before 0.7.0 refuse to
+open one. The [guide](https://sercanatalik.github.io/galata-vault/docs/docs/guide.html#upgrading-a-vault-to-hybrid-post-quantum-encryption)
+walks through the upgrade.
+
 ## Seams
 
 Nothing reaches the host unless it is handed the means:

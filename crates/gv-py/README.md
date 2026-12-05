@@ -105,6 +105,10 @@ not). When it announces an expiry less than 14 days away,
 
 ## Notes
 
+- Vaults are hybrid post-quantum (ML-KEM-768 with X25519). A token
+  registers its hybrid key the first time it is opened with 0.7.0 or later,
+  which is what lets the owner upgrade an older vault with `gv rotate`.
+  Package versions before 0.7.0 cannot open a vault once it is hybrid.
 - Python strings cannot be wiped from memory, so values you read live as
   long as your references to them.
 - The library never changes process limits or touches the OS keychain; the

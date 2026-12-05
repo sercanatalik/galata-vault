@@ -55,8 +55,8 @@ marker guarantees.
   signature under a new label; `RegisterTokenRequest`, `TokenSummary` and
   `ResealedBundle` gain an optional `record_sig`, and the capabilities
   advertise `formats.token_record` 1. This release reads and writes
-  descriptor 2, bundle 2, envelope 3, children 2, audit row 3 and request
-  signature 2, as 0.6.1 did. The server's database moves to schema 2 (one
+  descriptor 1, bundle 1, envelope 1, children 1, audit row 1 and request
+  signature 1, as 0.6.1 did. The server's database moves to schema 2 (one
   new column); a 0.6.1 server refuses a database that 0.6.2 has opened.
 
 ## [0.6.1] - 2026-12-04

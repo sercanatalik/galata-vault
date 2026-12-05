@@ -283,7 +283,7 @@ MUST return the same document as a server with the same policy.
 | Field | Type | Meaning |
 |---|---|---|
 | `protocols` | array of strings | The protocol versions served: `["1"]`. |
-| `formats` | object | The version of each format this build implements: `descriptor` 2, `bundle` 2, `envelope` 3, `children` 2, `audit_row` 3 (the row format it writes), `request_signature` 2, `token_record` 1 (the server stores owner-signed token records and returns them with the token list, signatures.md#4.1). 0 or absent means not advertised. |
+| `formats` | object | The version of each format this build implements: `descriptor` 1, `bundle` 1, `envelope` 1, `children` 1, `audit_row` 1 (the row format it writes), `request_signature` 1, `token_record` 1 (the server stores owner-signed token records and returns them with the token list, signatures.md#4.1). 0 or absent means not advertised. |
 | `proof_of_work` | `{"difficulty": n}` or null | What vault creation needs; null when it needs no challenge (hosted.md#2). |
 | `idle_expiry_days` | number or null | Days without an authenticated request before a vault expires; null when no vault expires (hosted.md#3). |
 | `limits` | object | The per-vault quotas: `max_names`, `max_value_bytes`, `max_versions`, `max_vault_bytes` (secrets and configs together), `max_tokens`, `max_configs`, `max_config_bytes`, `max_config_versions`. |
@@ -302,7 +302,7 @@ A default server's document:
 ```json
 {
   "protocols": ["1"],
-  "formats": {"descriptor": 2, "bundle": 2, "envelope": 3, "children": 2, "audit_row": 3, "request_signature": 2,
+  "formats": {"descriptor": 1, "bundle": 1, "envelope": 1, "children": 1, "audit_row": 1, "request_signature": 1,
               "token_record": 1},
   "proof_of_work": null,
   "idle_expiry_days": null,

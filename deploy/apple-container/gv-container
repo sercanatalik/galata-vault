@@ -4,7 +4,10 @@
 #
 #   gv-container build      build the image from this checkout
 #   gv-container config     write web.toml from this Mac's Tailscale identity
-#   gv-container init       create the sealed key store (asks for the passphrase)
+#   gv-container init [login]   create a login's sealed keyring (asks for its
+#                               passphrase); the first login on `allow` if none
+#   gv-container adopt [login]  carry a store from before per-login keyrings
+#                               over to a login, once (renames; no passphrase)
 #   gv-container up         start the container and point `tailscale serve` at it
 #   gv-container down       stop both
 #   gv-container status     what is running, and what is served
@@ -45,6 +48,31 @@ print(names[0])
 print(d["User"][str(me["UserID"])]["LoginName"])
 '
 }
+
+# The logins web.toml allows, one per line.
+allowed() {
+    python3 - "$HOME_DIR/config/web.toml" <<'PY'
+import sys, tomllib
+for login in tomllib.load(open(sys.argv[1], "rb")).get("allow", []):
+    print(login)
+PY
+}
+
+# The login named, or the first one allowed.
+login_arg() {
+    local login="${1:-}"
+    [[ -n "$login" ]] || login="$(allowed | head -1)"
+    [[ -n "$login" ]] || die "web.toml allows no login"
+    allowed | grep -qxF "$login" || die "$login is not on web.toml's allow list"
+    printf '%s' "$login"
+}
+
+# Before per-login keyrings (0.7), one sealed store sat at the top of gv-web's
+# data directory. gv-web refuses it until it is adopted.
+earlier_layout() { [[ -e "$HOME_DIR/data/gv-web/keys.age" ]]; }
+
+# At least one login has a keyring.
+has_keyring() { compgen -G "$HOME_DIR/data/gv-web/users/*/keys.age" >/dev/null; }
 
 running() { container list 2>/dev/null | awk 'NR > 1 { print $1 }' | grep -qx "$NAME"; }
 
@@ -102,14 +130,25 @@ case "${1:-}" in
         write_config
         running && die "the container is running, and holds the data directory: \`gv-container down\` first"
         [[ -t 0 ]] || die "init needs a terminal: the passphrase is typed here, and nowhere else"
+        earlier_layout && die "the store from before per-login keyrings is still here: \`gv-container adopt\` first"
+        login="$(login_arg "${2:-}")"
         # shellcheck disable=SC2046
-        container run --rm -it $(mounts) "$IMAGE" gv-web init --config /etc/galata-vault/web.toml
+        container run --rm -it $(mounts) "$IMAGE" gv-web init --login "$login" --config /etc/galata-vault/web.toml
+        ;;
+    adopt)
+        prepare
+        write_config
+        running && die "the container is running, and holds the data directory: \`gv-container down\` first"
+        earlier_layout || die "nothing to adopt: there is no store from before per-login keyrings"
+        login="$(login_arg "${2:-}")"
+        # shellcheck disable=SC2046
+        container run --rm $(mounts) "$IMAGE" gv-web adopt --login "$login" --config /etc/galata-vault/web.toml
         ;;
     up)
         prepare
         write_config
-        [[ -e "$HOME_DIR/data/gv-web/keys.age" ]] \
-            || die "no sealed key store yet: run \`gv-container init\` in a terminal first"
+        earlier_layout && die "gv-web refuses the store from before per-login keyrings: \`gv-container adopt\` first"
+        has_keyring || die "no login has a keyring yet: run \`gv-container init\` in a terminal first"
         if running; then
             echo "container: $NAME is already running"
         else
@@ -137,7 +176,9 @@ case "${1:-}" in
         ;;
     status)
         if running; then echo "container: $NAME is running"; else echo "container: $NAME is not running"; fi
-        if [[ -e "$HOME_DIR/data/gv-web/keys.age" ]]; then echo "sealed store: initialised"; else echo "sealed store: not initialised"; fi
+        if earlier_layout; then echo "sealed store: from before per-login keyrings (gv-container adopt)"
+        elif has_keyring; then echo "sealed store: $(compgen -G "$HOME_DIR/data/gv-web/users/*/keys.age" | wc -l | tr -d ' ') login keyring(s)"
+        else echo "sealed store: not initialised"; fi
         tailscale serve status
         ;;
     logs)

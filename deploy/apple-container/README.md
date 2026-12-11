@@ -26,7 +26,7 @@ unsealed, `gv-web` can decrypt, and so can anyone with root on this Mac.
 ```sh
 deploy/apple-container/gv-container build    # the image, from this checkout
 deploy/apple-container/gv-container check    # writes web.toml, validates it
-deploy/apple-container/gv-container init     # in a terminal: sets the passphrase
+deploy/apple-container/gv-container init     # in a terminal: your login's keyring and its passphrase
 deploy/apple-container/gv-container up       # starts it, and `tailscale serve`
 ```
 
@@ -40,7 +40,15 @@ It keeps everything in `~/.galata-vault` (`GV_CONTAINER_HOME` moves it):
 |---|---|
 | `config/web.toml` | `gv-web`'s configuration, written from this Mac's Tailscale name and login. Yours to edit: add logins to `allow` here |
 | `data/gv-server/` | the vault database and its journal. **Back this up** |
-| `data/gv-web/` | the sealed keys, the activity log, the throttle |
+| `data/gv-web/` | each login's sealed keyring under `users/`, the activity log, the throttle |
+
+**Keyrings are per login** (0.7). `init` creates one for the first login on
+`allow`, or for the login named (`gv-container init <login>`), before anyone
+can claim it from a browser; `up` refuses until one exists. A data directory
+from before 0.7 holds one store at the top of `data/gv-web/`, which `gv-web`
+refuses: `gv-container adopt [login]` carries it over to that login once, by
+renaming, and the same passphrase unseals it. `up` and `init` name the step
+when it is due.
 
 `gv-container launchd` prints a LaunchAgent that runs `up` at login. The
 container comes up sealed after every start; someone has to unseal it.

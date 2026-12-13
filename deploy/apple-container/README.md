@@ -50,8 +50,38 @@ refuses: `gv-container adopt [login]` carries it over to that login once, by
 renaming, and the same passphrase unseals it. `up` and `init` name the step
 when it is due.
 
-`gv-container launchd` prints a LaunchAgent that runs `up` at login. The
-container comes up sealed after every start; someone has to unseal it.
+### Kept running by launchd
+
+`gv-container run` does what `up` does, but keeps the container in the
+foreground (`container run --rm`, no `-d`) and returns when the container
+stops. Run it under a LaunchAgent with `RunAtLoad` and `KeepAlive`, and
+launchd starts the vault at login and starts it again whenever it stops.
+`run` re-applies both `tailscale serve` mappings on every start. A serve that
+fails is logged and doesn't stop the vault, because hosts on this Mac read
+`gv-server` over loopback.
+
+On a Galata deployment, galata-datawatch installs that agent as
+`com.galata.vault-hosted` (`scripts/install-services.sh vault-hosted`):
+
+```sh
+deploy/apple-container/gv-container down             # the copy `up` started, if any
+../galata-datawatch/scripts/install-services.sh vault-hosted
+```
+
+`run` refuses while a container that `up` started is running, because that
+container isn't the job's to stop. launchd retries every few seconds, so
+`down` is enough to hand the vault over. The reverse also holds: while the
+agent is loaded, `down` is undone within seconds. To stop the vault for good,
+remove the agent (`install-services.sh --uninstall vault-hosted`).
+
+The container comes up sealed after every start. **Services don't need it
+unsealed**: a host with a token reads `gv-server` whether `gv-web` is sealed
+or not ([docs/hosted-ui.md](../../docs/hosted-ui.md)). Unsealing is only for
+a person using the UI.
+
+`gv-container launchd` still prints the older agent, which runs `up` once at
+login. That agent doesn't notice if the container stops afterwards, so
+prefer `run`.
 
 ## What is different from a plain host
 
@@ -95,5 +125,6 @@ rest, on top of its passphrase.
   ([deploy/README.md](../README.md#on-a-tailnet), step 3).
 - No ACL change: who can reach ports 443 and 8443 on this Mac is your
   tailnet's policy. `gv-web` admits only the logins in `allow` either way.
-- The container does not restart itself if it stops; the LaunchAgent starts
-  it at login only.
+- The container does not restart itself if it stops. Its supervisor does:
+  run it with `gv-container run` under a KeepAlive LaunchAgent (above), not
+  with `up`.

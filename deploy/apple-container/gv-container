@@ -9,6 +9,8 @@
 #   gv-container adopt [login]  carry a store from before per-login keyrings
 #                               over to a login, once (renames; no passphrase)
 #   gv-container up         start the container and point `tailscale serve` at it
+#   gv-container run        the same, in the foreground, for a supervisor
+#                           (launchd KeepAlive): returns when the container stops
 #   gv-container down       stop both
 #   gv-container status     what is running, and what is served
 #   gv-container check      run `gv-web check` in the image
@@ -110,6 +112,31 @@ prepare() {
     chmod 700 "$HOME_DIR" "$HOME_DIR/data"
 }
 
+# What `up` and `run` both need before the container may start.
+preflight() {
+    prepare
+    write_config
+    earlier_layout && die "gv-web refuses the store from before per-login keyrings: \`gv-container adopt\` first"
+    has_keyring || die "no login has a keyring yet: run \`gv-container init\` in a terminal first"
+}
+
+# The one `container run` line, after `container run`: `up` adds -d, `run`
+# adds --rm. Published on this Mac's loopback only: `tailscale serve` is what
+# faces the tailnet, and nothing else on the network may.
+run_args() {
+    printf '%s\n' --name "$NAME" -m 1G -p "127.0.0.1:8750:18750" -p "127.0.0.1:8751:18751"
+    mounts
+    printf '%s\n' "$IMAGE"
+}
+
+# Point `tailscale serve` at the container. The same two mappings each time,
+# so a second pass changes nothing (`tailscale serve --bg` replaces the
+# handler at a port, it does not add one).
+serve() {
+    tailscale serve --bg --https="$SERVER_PORT" http://127.0.0.1:8750 >/dev/null \
+        && tailscale serve --bg --https="$WEB_PORT" http://127.0.0.1:8751 >/dev/null
+}
+
 case "${1:-}" in
     build)
         cd "$ROOT"
@@ -145,27 +172,38 @@ case "${1:-}" in
         container run --rm $(mounts) "$IMAGE" gv-web adopt --login "$login" --config /etc/galata-vault/web.toml
         ;;
     up)
-        prepare
-        write_config
-        earlier_layout && die "gv-web refuses the store from before per-login keyrings: \`gv-container adopt\` first"
-        has_keyring || die "no login has a keyring yet: run \`gv-container init\` in a terminal first"
+        preflight
         if running; then
             echo "container: $NAME is already running"
         else
             container delete "$NAME" >/dev/null 2>&1 || true
-            # Published on this Mac's loopback only: `tailscale serve` is
-            # what faces the tailnet, and nothing else on the network may.
             # shellcheck disable=SC2046
-            container run -d --name "$NAME" -m 1G \
-                -p "127.0.0.1:8750:18750" -p "127.0.0.1:8751:18751" \
-                $(mounts) "$IMAGE" >/dev/null
+            container run -d $(run_args) >/dev/null
             echo "container: $NAME started"
         fi
-        tailscale serve --bg --https="$SERVER_PORT" http://127.0.0.1:8750 >/dev/null
-        tailscale serve --bg --https="$WEB_PORT" http://127.0.0.1:8751 >/dev/null
+        serve || die "the container runs, but \`tailscale serve\` refused"
         tailscale serve status
         echo
         echo "It starts sealed. Open $(sed -n 's/^origin *= *"\(.*\)"/\1/p' "$HOME_DIR/config/web.toml") and unseal."
+        ;;
+    run)
+        # For launchd (KeepAlive): the container in the foreground, so the
+        # job lives exactly as long as the container does and launchd starts
+        # it again when it stops. `exec`, so launchd's SIGTERM reaches
+        # `container run`, which passes the stop to the container.
+        preflight
+        # One instance: a container started by `up` is not this job's to
+        # stop. Refusing makes launchd retry until someone runs `down`.
+        running && die "$NAME is already running, started outside this job: \`gv-container down\` first, and this job starts it within seconds"
+        # A container left stopped (one killed hard keeps its name).
+        container delete "$NAME" >/dev/null 2>&1 || true
+        # Services read gv-server over loopback, not through Tailscale, so a
+        # serve that fails is said and does not hold the vault back. The
+        # mappings persist in Tailscale; the next start re-applies them.
+        serve || echo "gv-container: \`tailscale serve\` refused; the vault answers on loopback, not yet on the tailnet" >&2
+        echo "gv-container: starting $NAME in the foreground (it starts sealed)" >&2
+        # shellcheck disable=SC2046
+        exec container run --rm $(run_args)
         ;;
     down)
         tailscale serve --https="$WEB_PORT" off >/dev/null 2>&1 || true
@@ -222,7 +260,7 @@ case "${1:-}" in
 EOF
         ;;
     *)
-        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 2
         ;;
 esac

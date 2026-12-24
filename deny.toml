@@ -44,6 +44,11 @@ multiple-versions = "allow"
 [advisories]
 # A vulnerable dependency in a secrets service is a stop, not a warning.
 yanked = "deny"
+# Unmaintained crates anywhere in the tree, not only the workspace's direct
+# dependencies (newer cargo-deny's default). Each one is looked at and
+# either replaced or ignored below with its reason; with the narrower default
+# the transitive ones went unreported and their ignores matched nothing.
+unmaintained = "all"
 # IGNORED, EACH WITH THE REASON IT CANNOT BE FIXED HERE AND WHAT WOULD END IT.
 # An entry is removed the day its condition is met; `cargo deny` warns when an
 # ignored advisory no longer matches anything, which is the reminder.

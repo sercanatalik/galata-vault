@@ -12,6 +12,8 @@ marker guarantees.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-24
+
 ### Security
 
 - **`serde_json` 1.0.157, `p521` 0.14.1 and `serde` 1.0.230.** `serde_json`
@@ -460,7 +462,8 @@ attestations on the GitHub release.
   other than your own, and what this build deliberately does not implement.
 - This changelog, and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
-[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sercanatalik/galata-vault/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.8.0
 [0.7.0]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.7.0
 [0.6.2]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.2
 [0.6.1]: https://github.com/sercanatalik/galata-vault/releases/tag/v0.6.1

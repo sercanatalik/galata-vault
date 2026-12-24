@@ -700,8 +700,8 @@ impl Limits {
     /// - per retained secret and config version: two hex name indexes, the
     ///   version and write time, a longest-name ciphertext, the record
     ///   signature and the JSON framing;
-    /// - a signed, resealed bundle, a token record and a revoke entry for
-    ///   every permitted token;
+    /// - a signed, resealed bundle, a token record, a revoke entry and an
+    ///   allow-list of every name for every permitted token;
     /// - the signed descriptor, the signed owner bundle and a fixed margin.
     pub fn max_rotation_body(&self) -> usize {
         fn b64(n: u64) -> u64 {
@@ -724,6 +724,10 @@ impl Limits {
         // {"token_id":"","bundle":{"sealed":"","sig":""},"record_sig":"","kem_record_sig":""},
         // with the records' own signatures counted below.
         const TOKEN_FRAME: u64 = 92;
+        // ,"allow_list":[] around a token's re-indexed allow-list, and per
+        // name its quotes and comma. A list names each secret at most once.
+        const ALLOW_FRAME: u64 = 16;
+        const ALLOW_ITEM: u64 = INDEX_HEX + 3;
         const MARGIN: u64 = 4096;
 
         let versions = u64::from(self.max_names) * u64::from(self.max_versions)
@@ -732,6 +736,7 @@ impl Limits {
         let total = b64(self.max_vault_bytes + versions * HYBRID_SEAL)
             + versions * (2 * INDEX_HEX + 2 * DIGITS + b64(NAME_CT) + SIG + VERSION_FRAME)
             + tokens * (TOKEN_HEX + b64(BUNDLE) + 3 * SIG + TOKEN_FRAME)
+            + tokens * (ALLOW_FRAME + u64::from(self.max_names) * ALLOW_ITEM)
             + tokens * (TOKEN_HEX + 3)
             + b64(DESCRIPTOR)
             + SIG
@@ -1015,6 +1020,13 @@ pub struct ResealedBundle {
     /// hybrid key and keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_record_sig: Option<Sig64>,
+    /// The token's read allow-list, as the new generation indexes the same
+    /// names. Each generation has its own name key, so the list the token was
+    /// minted with names nothing once the vault has rotated; the owner
+    /// re-indexes it in the rotation. The server requires it for a token
+    /// that has an allow-list and refuses it for one that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_list: Option<Vec<NameHmac>>,
 }
 
 impl ResealedBundle {
@@ -1024,7 +1036,13 @@ impl ResealedBundle {
             bundle,
             record_sig: None,
             kem_record_sig: None,
+            allow_list: None,
         }
+    }
+
+    pub fn with_allow_list(mut self, allow_list: Option<Vec<NameHmac>>) -> ResealedBundle {
+        self.allow_list = allow_list;
+        self
     }
 
     pub fn with_kem_record(mut self, kem_record_sig: Option<Sig64>) -> ResealedBundle {
@@ -1804,6 +1822,11 @@ mod tests {
                     bundle: bundle(),
                     record_sig: Some(Sig64([0x44; 64])),
                     kem_record_sig: Some(Sig64([0x55; 64])),
+                    allow_list: Some(
+                        (0..limits.max_names)
+                            .map(|i| NameHmac([i as u8; 32]))
+                            .collect(),
+                    ),
                 })
                 .collect(),
             revoke: vec![TokenId([0xbb; 16]); limits.max_tokens as usize],

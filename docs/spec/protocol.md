@@ -304,10 +304,17 @@ batch. It is the only way to cut off a revoked holder's copies of the keys.
    number and write time; tombstones stay tombstones.
 6. It seals and signs a new owner bundle, and a new bundle of the right kind
    for every surviving token, for the new generation.
-7. It sends `POST /v1/vault/rotations` with the generation and revision the
+7. It re-indexes every surviving read token's allow-list: a list holds name
+   indexes (`NameHmac`), each generation's name key gives the same name
+   another index, and step 5 yields each retained secret's old and new
+   index. A list entry that is no retained secret's old index cannot be
+   carried, and the client MUST stop the rotation and name the token, with
+   nothing sent; the owner revokes it and mints it again. Carried, the list
+   holds each new index once.
+8. It sends `POST /v1/vault/rotations` with the generation and revision the
    batch was built from, the descriptor, the owner bundle, every rotated
-   secret and config version, every resealed bundle, and the tokens to revoke
-   in the same step.
+   secret and config version, every resealed bundle with its token's
+   re-indexed allow-list, and the tokens to revoke in the same step.
 
 The server checks: owner-only; every value is age v1; the generation and
 revision are current (409 `conflict`: the vault changed, rebuild); the
@@ -316,12 +323,18 @@ record verifies under the new writer key for its kind; every bundle is
 owner-signed for the new generation and, for a token, its stored scope; a
 record sent with a resealed bundle is owner-signed for the token's stored
 scope and box key, and is then stored (a rotation never clears a record);
+a resealed bundle carries an allow-list exactly when its token has one
+(`incomplete_rotation` for a list left out, which would leave the token
+reading nothing; `invalid_request` for a list given a token without one),
+and a carried list names only secrets of the batch, each once
+(`invalid_request`), and replaces the stored one;
 and the batch is complete (`incomplete_rotation`): every retained version exactly
 once with its write time and tombstone flag, every revoked token in the
 vault, and exactly one resealed bundle for every surviving token. It then
 applies the batch in one transaction, journaled (http-api.md#2). A server's
 request body limit MUST allow the largest batch its quotas allow, hybrid
-bundles and a hybrid descriptor included, and each retained version
+bundles, a hybrid descriptor and an allow-list of every name for every
+token included, and each retained version
 resealed to a hybrid key: the rotation of §8.1 carries every value about
 1.5 kB larger than the server stores it, and a rotation is not held to the
 vault's byte quota. After a rotation, token holders

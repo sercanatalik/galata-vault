@@ -477,6 +477,88 @@ async fn token_records_are_checked_kept_and_served_to_the_owner() {
     assert_eq!(h.capabilities().await.formats.unwrap().token_record, 1);
 }
 
+/// A read token's allow-list is indexed by the generation's name key, so a
+/// rotation carries it re-indexed. The server requires it for a token that
+/// has one, refuses it for one that has none, and keeps only names of the new
+/// generation; the token then reads what it was minted for, and nothing else.
+#[tokio::test]
+async fn a_rotation_carries_a_read_tokens_allow_list() {
+    let h = Harness::new();
+    let v = h.create_vault().await;
+    h.write(&v, "K", b"k", Pre::Create).await;
+    h.write(&v, "L", b"l", Pre::Create).await;
+    let scoped = TokenKeys::generate(v.id());
+    let mut request = Harness::registration(&v, &scoped, Scope::Read, 0);
+    request.allow_list = Some(vec![v.full.name_key.hmac("K")]);
+    assert_eq!(
+        h.register(&v.owner, &request).await.status,
+        StatusCode::CREATED
+    );
+    let open = h.mint(&v, Scope::Read).await;
+    let status = h.status(&v.owner).await;
+    let rotation = build_rotation_with(
+        &v.owner,
+        &status,
+        &v.descriptor,
+        &v.full,
+        &h.versions(&v, RecordKind::Secret),
+        &h.versions(&v, RecordKind::Config),
+        &[],
+        Unsigned::Refuse,
+        h.now(),
+    )
+    .unwrap();
+    let next_key = rotation.new_bundle.name_key.clone();
+    let built = rotation.request;
+    let slot = |id: TokenId| built.tokens.iter().position(|t| t.token_id == id).unwrap();
+    let (si, oi) = (slot(scoped.id()), slot(open.id()));
+    let good = built.clone();
+    assert_eq!(good.tokens[si].allow_list, Some(vec![next_key.hmac("K")]));
+    assert_eq!(good.tokens[oi].allow_list, None);
+    let submit = |request: RotationRequest| {
+        h.send(h.signed(
+            &v.owner,
+            "POST",
+            "/v1/vault/rotations",
+            serde_json::to_vec(&request).unwrap(),
+        ))
+    };
+
+    // A client that does not carry the list: the token would read nothing.
+    let mut dropped = built.clone();
+    dropped.tokens[si].allow_list = None;
+    // A list the token never had, a stale index, and one name twice.
+    let mut added = built.clone();
+    added.tokens[oi].allow_list = Some(vec![next_key.hmac("L")]);
+    let mut stale = built.clone();
+    stale.tokens[si].allow_list = Some(vec![v.full.name_key.hmac("K")]);
+    let mut twice = built.clone();
+    twice.tokens[si].allow_list = Some(vec![next_key.hmac("K"), next_key.hmac("K")]);
+    let r = submit(dropped).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::UNPROCESSABLE_ENTITY, "incomplete_rotation")
+    );
+    for bad in [added, stale, twice] {
+        let r = submit(bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
+    }
+    assert_eq!(h.status(&v.owner).await.generation, 1, "nothing changed");
+
+    let r = submit(good).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let listed = h.status(&v.owner).await.tokens.unwrap();
+    let entry = listed.iter().find(|t| t.token_id == scoped.id()).unwrap();
+    assert_eq!(entry.allow_list, Some(vec![next_key.hmac("K")]));
+    let path = |name: &str| format!("/v1/secrets/{}", next_key.hmac(name).to_hex());
+    assert_eq!(h.get(&scoped, &path("K")).await.status, StatusCode::OK);
+    assert_eq!(
+        h.get(&scoped, &path("L")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.get(&open, &path("L")).await.status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn deleting_a_vault_removes_it_and_its_tokens() {
     let h = Harness::new();

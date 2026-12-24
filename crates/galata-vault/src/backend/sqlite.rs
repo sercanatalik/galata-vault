@@ -832,12 +832,20 @@ fn rotate(
     )?;
     let revoked = delete_tokens(tx, pk, &r.revoke)?;
     for t in &r.tokens {
+        let allow = t
+            .allow_list
+            .as_ref()
+            .map(|l| serde_json::to_string(l).expect("hex ids serialize"));
         tx.execute(
             // A record given in the rotation is kept; one already stored is
-            // never cleared by a rotation that does not carry it.
+            // never cleared by a rotation that does not carry it. So with an
+            // allow-list: the one carried, re-indexed for the new
+            // generation, replaces the stored one; a rotation journaled
+            // before lists were carried leaves it as it was.
             "UPDATE tokens SET bundle = ?1, bundle_sig = ?2, generation = ?3,
                                record_sig = COALESCE(?6, record_sig),
-                               kem_record_sig = COALESCE(?7, kem_record_sig)
+                               kem_record_sig = COALESCE(?7, kem_record_sig),
+                               allow_list = COALESCE(?8, allow_list)
              WHERE vault_pk = ?4 AND token_id = ?5",
             params![
                 &t.bundle.sealed.0,
@@ -847,6 +855,7 @@ fn rotate(
                 &t.token_id.0[..],
                 t.record_sig.as_ref().map(|s| &s.0[..]),
                 t.kem_record_sig.as_ref().map(|s| &s.0[..]),
+                allow,
             ],
         )?;
     }

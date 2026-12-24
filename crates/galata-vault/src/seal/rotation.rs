@@ -27,6 +27,8 @@
 //! The server applies all of it or none of it, and refuses a batch built from
 //! a stale revision, missing any retained version, or failing any signature.
 
+use std::collections::HashMap;
+
 use crate::keys::{
     FullBundle, KeyError, OwnerKeys, seal_child_key, seal_for_scope, seal_owner_bundle,
     verify_kem_proof,
@@ -36,7 +38,7 @@ use crate::proto::api::{
 };
 use crate::proto::children::{ChildEntry, ChildMode, ChildrenRecord};
 use crate::proto::descriptor::Descriptor;
-use crate::proto::ids::{B64, EncKey, TokenId};
+use crate::proto::ids::{B64, EncKey, NameHmac, TokenId};
 use crate::proto::record::RecordKind;
 
 use crate::seal::SealError;
@@ -406,6 +408,37 @@ pub fn build_rotation_plan(
         }
     }
 
+    // Each generation indexes names with its own key, so a read token's
+    // allow-list is carried over by re-indexing each name it holds: the old
+    // index of every retained secret version and its new one are both in
+    // the batch. An index that names no retained secret cannot be carried;
+    // the rotation stops and names the token rather than leave it reading
+    // nothing, or reading a name it was never meant to.
+    let reindex: HashMap<NameHmac, NameHmac> = rotated_secrets
+        .iter()
+        .map(|v| (v.old_name_hmac, v.name_hmac))
+        .collect();
+    let mut allow_lists = HashMap::new();
+    let mut unmapped = Vec::new();
+    for t in tokens.iter().filter(|t| !revoke.contains(&t.token_id)) {
+        let Some(list) = &t.allow_list else { continue };
+        let mut next_list: Vec<NameHmac> = Vec::with_capacity(list.len());
+        for h in list {
+            match reindex.get(h) {
+                Some(n) if !next_list.contains(n) => next_list.push(*n),
+                Some(_) => {}
+                None => {
+                    unmapped.push(t.token_id);
+                    break;
+                }
+            }
+        }
+        allow_lists.insert(t.token_id, next_list);
+    }
+    if !unmapped.is_empty() {
+        return Err(SealError::AllowListNotCarried(unmapped));
+    }
+
     let mut resealed = Vec::with_capacity(tokens.len());
     for t in tokens.iter().filter(|t| !revoke.contains(&t.token_id)) {
         let scope = t.scope.get().ok_or_else(|| {
@@ -432,7 +465,8 @@ pub fn build_rotation_plan(
         resealed.push(
             ResealedBundle::new(t.token_id, bundle)
                 .with_record(record)
-                .with_kem_record(kem_record),
+                .with_kem_record(kem_record)
+                .with_allow_list(allow_lists.remove(&t.token_id)),
         );
     }
 

@@ -186,6 +186,26 @@ fn quick() -> Timings {
     }
 }
 
+/// Run `open`, which takes a data directory's lock, again while that lock is
+/// only briefly held. A `gv` this test binary spawns from another thread
+/// carries a copy of every descriptor between fork and exec, the lock's
+/// included, so a gv-web restarted in that window finds its own directory
+/// "already open". A directory that stays held still fails, after 2 s.
+fn while_lock_lingers<T>(mut open: impl FnMut() -> anyhow::Result<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match open() {
+            Err(e)
+                if e.to_string().contains("already open in another gv-web")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r.unwrap(),
+        }
+    }
+}
+
 /// The host: a data directory and a running `gv-web`.
 struct Web {
     handle: Option<WebHandle>,
@@ -279,24 +299,26 @@ impl Web {
     }
 
     fn init(&self, passphrase: &'static str) {
-        galata_vault::web::init(
-            &Web::config(&self.data, &self.server),
-            OWNER,
-            true,
-            FACTOR,
-            &mut |_| Ok(passphrase.to_owned()),
-        )
-        .unwrap();
+        while_lock_lingers(|| {
+            galata_vault::web::init(
+                &Web::config(&self.data, &self.server),
+                OWNER,
+                true,
+                FACTOR,
+                &mut |_| Ok(passphrase.to_owned()),
+            )
+        });
     }
 
     fn start(&mut self) {
         let enrol = self.enrol.then(|| self.enrol_port.unwrap_or(0));
-        let handle = galata_vault::web::start(WebOptions {
-            config: Web::config_with(&self.data, &self.server, enrol),
-            timings: self.timings,
-            work_factor: self.factor,
-        })
-        .unwrap();
+        let handle = while_lock_lingers(|| {
+            galata_vault::web::start(WebOptions {
+                config: Web::config_with(&self.data, &self.server, enrol),
+                timings: self.timings,
+                work_factor: self.factor,
+            })
+        });
         assert!(handle.addr.ip().is_loopback());
         assert_eq!(handle.enroll_addr.is_some(), self.enrol);
         self.enrol_port = handle.enroll_addr.map(|a| {
@@ -2670,17 +2692,19 @@ fn a_server_on_the_same_host_is_dialled_over_loopback_under_its_own_name() {
         )
         .unwrap()
     };
-    galata_vault::web::init(&config(None), OWNER, true, FACTOR, &mut |_| {
-        Ok(PASSPHRASE.to_owned())
-    })
-    .unwrap();
-    let start = |connect: Option<&str>| {
-        galata_vault::web::start(WebOptions {
-            config: config(connect),
-            timings: quick(),
-            work_factor: FACTOR,
+    while_lock_lingers(|| {
+        galata_vault::web::init(&config(None), OWNER, true, FACTOR, &mut |_| {
+            Ok(PASSPHRASE.to_owned())
         })
-        .unwrap()
+    });
+    let start = |connect: Option<&str>| {
+        while_lock_lingers(|| {
+            galata_vault::web::start(WebOptions {
+                config: config(connect),
+                timings: quick(),
+                work_factor: FACTOR,
+            })
+        })
     };
     let browser = |handle: &WebHandle| Browser {
         base: format!("http://{}", handle.addr),

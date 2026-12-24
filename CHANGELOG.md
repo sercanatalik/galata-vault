@@ -12,8 +12,23 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Security
+
+- **`serde_json` 1.0.157, `p521` 0.14.1 and `serde` 1.0.230.** `serde_json`
+  before 1.0.157 could overflow the stack parsing untrusted input
+  (RUSTSEC-2026-0650), skipped validation deserializing a `RawValue` from a
+  map (RUSTSEC-2026-0649), and could produce a non-UTF-8 error message for a
+  `bool` map key (RUSTSEC-2026-0659); gv-server and gv-web parse request
+  bodies with it. `p521` 0.14.0 could leak a private key through its
+  prehash signing APIs (RUSTSEC-2026-0662); it is linked only through
+  `age`'s HPKE, which encrypts and never signs with it. The versions
+  replaced were also yanked.
+
 ### Fixed
 
+- **`rmcp` 3.17.0 (the MCP server).** `rmcp` was pinned to 3.12.1 but its
+  macros crate was not, so a build without this lockfile took macros 3.17
+  that name a function 3.12.1 lacks, and `gv-mcp` failed to compile.
 - **A read token kept by a rotation keeps its allow-list.** Each generation
   indexes names with its own key, and the allow-list a token was minted with
   (`token mint --only`) was left indexed by the old one, so after `gv rotate`

@@ -63,6 +63,21 @@ fn unsigned_tokens(ids: &[TokenId]) -> String {
     )
 }
 
+fn allow_list_not_carried(ids: &[TokenId]) -> String {
+    let list = ids
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} read token{} an allow-list naming a secret this vault does not hold ({list}), so          {} cannot be carried into the new generation; revoke {} (`token revoke`), rotate,          and mint again",
+        ids.len(),
+        if ids.len() == 1 { " has" } else { "s have" },
+        if ids.len() == 1 { "it" } else { "they" },
+        if ids.len() == 1 { "it" } else { "them" },
+    )
+}
+
 fn tokens_not_ready(ids: &[TokenId]) -> String {
     let list = ids
         .iter()
@@ -132,6 +147,11 @@ pub enum SealError {
     /// records existed, or stripped of theirs. Nothing was built or sent.
     #[error("{}", unsigned_tokens(.0))]
     UnsignedTokens(Vec<TokenId>),
+    /// Read tokens whose allow-list names a secret this vault does not
+    /// hold, so it cannot be re-indexed for the new generation. Nothing was
+    /// built or sent.
+    #[error("{}", allow_list_not_carried(.0))]
+    AllowListNotCarried(Vec<TokenId>),
     #[error(
         "the ciphertext holds a {found}, not a {expected}; the server may have swapped entries"
     )]

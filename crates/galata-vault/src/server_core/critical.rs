@@ -10,7 +10,7 @@
 //! creating vaults, writing records and children, and deleting old vaults
 //!. Deletion is journaled here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::backend::{Ctx, StoreError};
 use crate::proto::api::{
@@ -20,7 +20,7 @@ use crate::proto::api::{
 };
 use crate::proto::audit::{Actor, AuditAction};
 use crate::proto::descriptor::Descriptor;
-use crate::proto::ids::{Key32, TokenId, VaultId};
+use crate::proto::ids::{Key32, NameHmac, TokenId, VaultId};
 use crate::proto::integrity::{IntegrityError, verify_ed25519};
 use crate::proto::record::{RecordContext, RecordKind};
 use crate::proto::sig::MAX_SKEW_SECS;
@@ -171,16 +171,24 @@ pub(crate) fn rotate(core: &Core, caller: &Caller, body: &[u8]) -> Result<CoreRe
         .map(|t| {
             (
                 t.token_id,
-                (t.scope, t.box_pub, t.kem_pub, t.kem_record_sig.is_some()),
+                (
+                    t.scope,
+                    t.box_pub,
+                    t.kem_pub,
+                    t.kem_record_sig.is_some(),
+                    t.allow_list.is_some(),
+                ),
             )
         })
         .collect();
+    let next_names: HashSet<NameHmac> = request.secrets.iter().map(|v| v.name_hmac).collect();
     for t in &request.tokens {
-        let (scope, box_pub, kem_pub, kem_signed) = stored.get(&t.token_id).ok_or_else(|| {
-            CoreError::from(StoreError::IncompleteRotation(
-                "a resealed bundle names a token not in this vault",
-            ))
-        })?;
+        let (scope, box_pub, kem_pub, kem_signed, scoped) =
+            stored.get(&t.token_id).ok_or_else(|| {
+                CoreError::from(StoreError::IncompleteRotation(
+                    "a resealed bundle names a token not in this vault",
+                ))
+            })?;
         t.bundle.verify(
             &vault.owner_sign_pub,
             &vault.vault_id,
@@ -214,6 +222,35 @@ pub(crate) fn rotate(core: &Core, caller: &Caller, body: &[u8]) -> Result<CoreRe
                 kem_pub,
                 sig,
             )?;
+        }
+        // A read token's allow-list is indexed by the generation's name key,
+        // so it is carried re-indexed, or the token would read nothing after
+        // the rotation. Only a token that has one carries one, and it names
+        // secrets of the new generation, each once.
+        match (&t.allow_list, *scoped) {
+            (None, true) => {
+                return Err(CoreError::from(StoreError::IncompleteRotation(
+                    "a surviving read token's allow-list is not carried into the new generation; \
+                     a client that predates carrying it must be upgraded to rotate this vault",
+                )));
+            }
+            (Some(_), false) => {
+                return Err(CoreError::invalid(
+                    "a rotation carries an allow-list only for a token that has one",
+                ));
+            }
+            (Some(list), true) => {
+                let mut seen = HashSet::with_capacity(list.len());
+                if !list
+                    .iter()
+                    .all(|h| next_names.contains(h) && seen.insert(*h))
+                {
+                    return Err(CoreError::invalid(
+                        "a carried allow-list names each secret of the new generation at most once",
+                    ));
+                }
+            }
+            (None, false) => {}
         }
         // In a hybrid generation every surviving token has a hybrid key the
         // owner signed for, and a bundle sealed to it.

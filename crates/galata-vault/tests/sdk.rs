@@ -932,6 +932,76 @@ fn a_classical_vault_becomes_hybrid_and_the_tokens_that_proved_a_key_follow() {
     );
 }
 
+/// A read token minted with an allow-list keeps it across rotations, from
+/// classical to hybrid and from hybrid to hybrid: each generation indexes
+/// names with its own key, and the rotation carries the list re-indexed.
+#[test]
+fn a_scoped_read_token_keeps_its_allow_list_across_rotations() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let env = classical_env();
+    env.put("DATABASE_URL", b"postgres://one");
+    env.put("STRIPE_KEY", b"sk_one");
+    let allow = Some(vec![env.owner.name_key().hmac("DATABASE_URL")]);
+    let (scoped, _) = env.owner.mint(Scope::Read, 0, allow).unwrap();
+    let reads = |what: &str| {
+        let reader = Vault::new(scoped.token_string().as_str(), &env.server.url).unwrap();
+        assert_eq!(
+            reader.secret("DATABASE_URL").unwrap().expose(),
+            b"postgres://one",
+            "{what}"
+        );
+        let refused = reader.secret("STRIPE_KEY").unwrap_err();
+        assert_eq!(refused.code(), "forbidden", "{what}");
+    };
+    reads("before any rotation");
+
+    let done = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(done.upgraded && done.hybrid);
+    reads("after the rotation to hybrid");
+    env.owner.refresh().unwrap();
+
+    let again = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    assert!(!again.upgraded && again.hybrid);
+    reads("after a hybrid rotation");
+}
+
+/// An allow-list naming a secret the vault does not hold cannot be
+/// re-indexed: the rotation stops and names the token, and changes nothing.
+/// Revoked first, the token no longer stands in the way.
+#[test]
+fn a_rotation_stops_at_an_allow_list_it_cannot_carry() {
+    use galata_vault::owner::{NotReady, Unsigned};
+
+    let env = env();
+    env.put("DATABASE_URL", b"postgres://one");
+    let allow = Some(vec![env.owner.name_key().hmac("NOT_YET_WRITTEN")]);
+    let (ahead, _) = env.owner.mint(Scope::Read, 0, allow).unwrap();
+    let err = env
+        .owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains(&ahead.id().to_string()) && text.contains("allow-list"),
+        "{text}"
+    );
+    env.owner.refresh().unwrap();
+    let before = env.owner.descriptor().generation;
+    env.owner.revoke(&ahead.id()).unwrap();
+    env.owner
+        .rotate_plan(&[], Unsigned::Refuse, NotReady::Refuse)
+        .unwrap();
+    env.owner.refresh().unwrap();
+    assert_eq!(env.owner.descriptor().generation, before + 1);
+}
+
 /// A classical vault full of small versions, with every token its quota
 /// allows, becomes hybrid in one rotation. Sealing each version to the
 /// hybrid key adds about 1.5 kB to it, so the batch is several times the

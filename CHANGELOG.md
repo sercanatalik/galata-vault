@@ -12,6 +12,21 @@ marker guarantees.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A read token kept by a rotation keeps its allow-list.** Each generation
+  indexes names with its own key, and the allow-list a token was minted with
+  (`token mint --only`) was left indexed by the old one, so after `gv rotate`
+  or `gv token revoke --rotate` a kept token listed `only ?` and could read
+  nothing. The rotation now carries each kept token's list re-indexed for
+  the new generation. A list naming a secret the vault does not hold cannot
+  be carried: the rotation stops and names the token (revoke it and mint it
+  again). The server refuses a rotation that leaves a token's list out, so a
+  client before this release cannot rotate a vault holding such a token, nor
+  can this client on a server before this release (#5).
+  Tokens already left with `only ?` by an earlier rotation are refused by the
+  same check: revoke and mint them again.
+
 ## [0.7.0] - 2026-12-05
 
 ### Added
